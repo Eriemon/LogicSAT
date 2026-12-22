@@ -1,0 +1,14 @@
+# Machine-specific settings and credentials
+.settings/
+.env
+.env.*
+
+# Local inputs, generated verification results and distribution files
+/ref/
+/results/
+/dist/
+
+# Cargo and Bazel build output
+target/
+/bazel-*
+/rattle/bazel-*
