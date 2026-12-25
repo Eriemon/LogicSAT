@@ -95,21 +95,64 @@ Read the status line in addition to the exit code. `BOUNDED N` covers N samples 
 - [Tests](tests/) contains the public regression suite, RTL fixtures and optional benchmark drivers. The [benchmark format](dataset/README.md) is public. Private inputs, external reference designs and raw run logs are excluded.
 - [Documentation](docs/README.md) covers the implementation, limitations and [release procedure](docs/release/README.md).
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=Eriemon/LogicSAT&amp;type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=Eriemon/LogicSAT&amp;type=date&amp;theme=dark">
+    <img alt="GitHub stars for Eriemon/LogicSAT over time" src="https://api.star-history.com/chart?repos=Eriemon/LogicSAT&amp;type=date">
+  </picture>
+</a>
+
 ## Authors and citation
 
-Maintained by [Eriemon](https://github.com/Eriemon). Cite the version you used. GitHub's “Cite this repository” action reads [CITATION.cff](CITATION.cff).
+Jiyuan Liu and He Li · Southeast University · HIQC (Heterogeneous Intelligence and Quantum Computing Laboratory)
 
-<!-- Publication references can be added here once bibliographic details are available. -->
+### Related research and future work
+
+[Fibo](https://eriemon.github.io/fibo-fpt2026.html) studies how multiple agents can coordinate the generation and refinement of FPGA RTL. After a revision, engineers often need to check whether the new implementation preserves the original behavior. LogicSAT can compare the two designs and return a replayable input sequence when their outputs diverge.
+
+Planned work includes broader clock and memory support and an independent Rattle implementation. See the [roadmap](docs/roadmap.md).
+
+### FPT 2026 paper citation
+
+Use this entry when citing the Fibo research.
 
 ```bibtex
-@software{logicsat_1_0_0,
-  author  = {{LogicSAT contributors}},
-  title   = {{LogicSAT}},
-  version = {1.0.0},
-  year    = {2026},
-  url     = {https://github.com/Eriemon/LogicSAT/tree/v1.0.0},
-  license = {Apache-2.0}
+@inproceedings{liu2026fibo,
+  author    = {Liu, Jiyuan and Gu, Fangtian and Tang, Yongming and Li, He},
+  title     = {{Fibo}: A Role-Orchestrated Agentic Reasoning Framework for Autonomous {FPGA} {RTL} Design},
+  booktitle = {2026 International Conference on Field Programmable Technology (FPT)},
+  year      = {2026},
+  month     = dec,
+  address   = {Honolulu, Hawaii, USA}
 }
 ```
 
-[Apache License 2.0](LICENSE) · [Report an issue](https://github.com/Eriemon/LogicSAT/issues) · [中文](README.md)
+### Software citation
+
+If you use LogicSAT in research, teaching or engineering, cite the software using [CITATION.cff](CITATION.cff) and specify the version you used.
+
+```bibtex
+@software{liu_2026_logicsat,
+  author  = {Liu, Jiyuan and Li, He},
+  title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust}},
+  year    = {2026},
+  version = {1.0.0},
+  url     = {https://github.com/Eriemon/LogicSAT},
+  license = {Apache-2.0},
+  note    = {Standalone RTL equivalence checker and SAT solver}
+}
+```
+
+---
+
+<p align="center">
+  <a href="rust/README.md">CLI guide</a>
+  <span>&nbsp;&bull;&nbsp;</span>
+  <a href="LICENSE">Apache License 2.0 (Apache-2.0)</a>
+  <span>&nbsp;&bull;&nbsp;</span>
+  <a href="CITATION.cff">Citation</a>
+  <span>&nbsp;&bull;&nbsp;</span>
+  <a href="mailto:erie@seu.edu.cn">Contact</a>
+</p>

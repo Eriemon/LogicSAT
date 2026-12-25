@@ -94,21 +94,64 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 - [测试目录](tests/) 提供公开回归、RTL 样例和独立基准驱动。[数据格式](dataset/README.md)公开，私有样本、参考设计和运行日志单独保存。
 - [文档索引](docs/README.md)包含技术说明、适用范围与[发布流程](docs/release/README.md)。
 
+## Star 历史
+
+<a href="https://www.star-history.com/?repos=Eriemon/LogicSAT&amp;type=date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=Eriemon/LogicSAT&amp;type=date&amp;theme=dark">
+    <img alt="GitHub stars for Eriemon/LogicSAT over time" src="https://api.star-history.com/chart?repos=Eriemon/LogicSAT&amp;type=date">
+  </picture>
+</a>
+
 ## 作者与引用
 
-项目由 [Eriemon](https://github.com/Eriemon) 维护。研究、教学或工程报告引用时，请注明所用版本。GitHub 的 “Cite this repository” 使用 [CITATION.cff](CITATION.cff)。
+Jiyuan Liu、He Li · Southeast University（东南大学）· HIQC（Heterogeneous Intelligence and Quantum Computing Laboratory）
 
-<!-- Publication references can be added here once bibliographic details are available. -->
+### 相关论文与后续工作
+
+[Fibo](https://eriemon.github.io/fibo-fpt2026.html) 研究如何协调多个智能体生成和修订 FPGA RTL。修订之后，工程师还需要判断哪些改动保留了原设计的行为。LogicSAT 可以用参考设计和修订后的 RTL 检查这一点，并在发现差异时给出可重放的输入序列。
+
+后续工作包括扩展时钟与存储器语义，以及开发独立的 Rattle 实现。详见[路线图](docs/roadmap.md)。
+
+### FPT 2026 论文引用
+
+引用 Fibo 的研究方法时，请使用以下论文条目。
 
 ```bibtex
-@software{logicsat_1_0_0,
-  author  = {{LogicSAT contributors}},
-  title   = {{LogicSAT}},
-  version = {1.0.0},
-  year    = {2026},
-  url     = {https://github.com/Eriemon/LogicSAT/tree/v1.0.0},
-  license = {Apache-2.0}
+@inproceedings{liu2026fibo,
+  author    = {Liu, Jiyuan and Gu, Fangtian and Tang, Yongming and Li, He},
+  title     = {{Fibo}: A Role-Orchestrated Agentic Reasoning Framework for Autonomous {FPGA} {RTL} Design},
+  booktitle = {2026 International Conference on Field Programmable Technology (FPT)},
+  year      = {2026},
+  month     = dec,
+  address   = {Honolulu, Hawaii, USA}
 }
 ```
 
-[Apache License 2.0](LICENSE) · [问题反馈](https://github.com/Eriemon/LogicSAT/issues) · [English](README-EN.md)
+### 软件引用
+
+如果在研究、教学或工程中使用了 LogicSAT，请引用 [CITATION.cff](CITATION.cff) 中的软件条目，并注明实际使用的版本。
+
+```bibtex
+@software{liu_2026_logicsat,
+  author  = {Liu, Jiyuan and Li, He},
+  title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust}},
+  year    = {2026},
+  version = {1.0.0},
+  url     = {https://github.com/Eriemon/LogicSAT},
+  license = {Apache-2.0},
+  note    = {Standalone RTL equivalence checker and SAT solver}
+}
+```
+
+---
+
+<p align="center">
+  <a href="rust/README.md">使用手册</a>
+  <span>&nbsp;&bull;&nbsp;</span>
+  <a href="LICENSE">Apache License 2.0 (Apache-2.0)</a>
+  <span>&nbsp;&bull;&nbsp;</span>
+  <a href="CITATION.cff">引用</a>
+  <span>&nbsp;&bull;&nbsp;</span>
+  <a href="mailto:erie@seu.edu.cn">联系</a>
+</p>
