@@ -184,6 +184,65 @@ def adversarial(tmp):
             execute(exe, args, ["EQUIVALENT" if equivalent else "COUNTEREXAMPLE"], int(not equivalent))
 
 
+def arithmetic_paths(tmp):
+    """Check the fast and general routes on the same functions and loop limits."""
+    a, b = tmp / "left.sv", tmp / "right.sv"
+    cmd = ["equiv", "m", str(a), "--", str(b), "-verify"]
+    header = "module m(input [31:0] a,output reg [5:0] y);"
+    a.write_text(header + "integer j; always @* begin y=0; "
+                 "for(j=0;j<32;j=j+1) y=y+a[j]; end endmodule")
+    for end in (32, 31):
+        b.write_text(header + "always_comb begin y=0; "
+                     f"for(int j=0;j<{end};j++) y=y+a[j]; end endmodule")
+        for tool in (RUST, RATTLE):
+            _, lines = execute(tool, cmd, ["EQUIVALENT" if end == 32 else "COUNTEREXAMPLE"], int(end == 31))
+            if end == 31:
+                require(any(line.startswith("v 1 a 1") for line in lines), lines)
+
+    # A free module input must be read in the current scope. A local-only
+    # function can omit the outer bindings even when called repeatedly.
+    header = "module m(input [7:0] a,b, input c, output [7:0] y);"
+    a.write_text(header + "assign y=(a^b) ^ {8{c}}; endmodule")
+    for bit in ("c", "1'b0"):
+        b.write_text(header + "function automatic [7:0] invert(input [7:0] t); "
+                     "invert=~t; endfunction function automatic [7:0] mask(input [7:0] t); "
+                     "mask=t ^ {8{" + bit + "}}; endfunction "
+                     "assign y=mask(invert(a)^invert(b)); endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, cmd, ["EQUIVALENT" if bit == "c" else "COUNTEREXAMPLE"], int(bit != "c"))
+
+    # Force the general path. An addition of two one-bit comparison
+    # results wraps to zero, unlike a 32-bit integer sum.
+    a.write_text(header + "assign y={7'b0,a[0]}; endmodule")
+    for index, equal in (("((3>2)+(4>1))", True), ("3*2-5", False)):
+        b.write_text(header + "assign y={7'b0,a[" + index + "]}; endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, cmd + ["-timeout", "10"], ["EQUIVALENT" if equal else "COUNTEREXAMPLE"], int(not equal))
+
+    # Guarded addition is valid only when the disabled word is the same
+    # full-width operand. A carry forced out before the mux stays lost.
+    a.write_text(header + "assign y=a+(c ? b : 8'd0); endmodule")
+    proc = header.replace("output ", "output reg ")
+    for start, add, equivalent in (("a", "a+b", True), ("b", "a+b", False),
+                                   ("a", "{1'b0,low}", False)):
+        b.write_text(proc + "wire [6:0] low=a+b; always @* begin y=" + start +
+                     "; if(c) y=" + add + "; end endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, cmd, ["EQUIVALENT" if equivalent else "COUNTEREXAMPLE"], int(not equivalent))
+
+    # The sign relation is local even though the subtractor has 128 inputs.
+    # A rare exception outside that relation must still yield a real model.
+    header = ("module m(input [63:0] a,b,output y); wire [63:0] d=a-b; "
+              "wire x=a[63],z=b[63],s=d[63]; assign y=")
+    a.write_text(header + "(x^z)&(s^x); endmodule")
+    for fault in ("", "^(a==64'h197ac0de713b)"):
+        b.write_text(header + "((~x&z&s)|(x&~z&~s))" + fault + "; endmodule")
+        for tool in (RUST, RATTLE):
+            _, lines = execute(tool, cmd, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], int(bool(fault)))
+            if fault:
+                require("v 1 a " + format(0x197AC0DE713B, "064b") in lines, lines)
+
+
 def interchange(tmp):
     """Require both directions of FST interchange and captured EQY pin names."""
     (tmp / "d.v").write_text(
@@ -294,6 +353,7 @@ def benchmark(checks, paired):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         adversarial(Path(directory))
+        arithmetic_paths(Path(directory))
         interchange(Path(directory))
         tasks = public(Path(directory))
     pairs = private() if Path("dataset/manifest.jsonl").is_file() else []

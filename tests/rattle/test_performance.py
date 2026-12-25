@@ -11,6 +11,7 @@ import sys
 import time
 
 from test_sat import verify
+from test_equivalence import FIRST, GOLD, GATE
 
 ROOT = Path.cwd()
 
@@ -47,6 +48,8 @@ def compare(key, args, expected, tools, legacy, repeats):
                 verify(check, ROOT / "dataset" / args[1], p.stdout)
             else:
                 status = [line for line in p.stdout.decode().splitlines() if line.startswith("s ")]
+                if expected == "inductive" and len(status) == 1 and status[0].startswith("s INDUCTIVE "):
+                    status = ["s INDUCTIVE"]
                 if p.returncode != int(expected == "counterexample") or status != ["s " + expected.upper()]:
                     raise AssertionError((key, name, status, p.returncode, p.stderr[:200]))
             if i >= 0:
@@ -76,13 +79,26 @@ def main():
                for r in rows]
         sat = [compare(p.stem, ["sat", str(p.relative_to("dataset"))], "unsat", tools, legacy, 12)
                for p in cnfs]
-        data[mode] = dict(rtl=rtl, sat=sat)
-        for label, group in (("rtl", rtl), ("cnf", sat)):
+        public = []
+        for top, first in FIRST.items():
+            for fault in (False, True):
+                cmd = "induct" if first > 1 and not fault else "equiv"
+                args = [cmd, top, "../" + GOLD, "--", "../" + GATE]
+                if fault:
+                    args.append("-DINJECT_FAULT=1")
+                if first > 1:
+                    args.extend(["-reset", "rst", "1"])
+                    if fault:
+                        args.extend(["-seq", "10"])
+                expected = "counterexample" if fault else "inductive" if cmd == "induct" else "equivalent"
+                public.append(compare(top + "/" + expected, args + ["-verify"], expected, tools, legacy, 12))
+        data[mode] = dict(rtl=rtl, sat=sat, public=public)
+        for label, group in (("rtl", rtl), ("cnf", sat), ("public", public)):
             sums = [round(sum(r[k] for r in group), 3) for k in tools]
             print(f"> INFO: [{mode}] {label} old/new/rust ms={sums}", flush=True)
         for r in sat:
             print(f"> INFO: [{mode}] {r['id'][:8]} {r['old']:.3f} {r['new']:.3f} {r['rust']:.3f}")
-    target = ROOT / "results/rattle/tuning"
+    target = ROOT / "results/rattle/targeted"
     target.mkdir(parents=True, exist_ok=True)
     (target / "timings.json").write_text(json.dumps(data, indent=2) + "\n")
 

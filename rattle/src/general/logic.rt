@@ -32,15 +32,15 @@ impl Bit {
 }
 
 pub fn number(v: u128, w: usize) -> Word {
-    (0..w)
-        .map(|i| {
-            if i < 128 && v >> i & 1 != 0 {
-                ONE
-            } else {
-                ZERO
-            }
-        })
-        .collect()
+    let mut bits = vec![ZERO; w];
+    let mut rest = v;
+    while rest != 0 {
+        let i = rest.trailing_zeros() as usize;
+        if i >= w { break; }
+        bits[i] = ONE;
+        rest &= rest-1;
+    }
+    bits
 }
 
 pub fn integer(v: &[Bit]) -> Option<u128> {
@@ -78,6 +78,7 @@ struct Graph {
     differences: HashMap<Word, (Word, Word)>,
     quotients: HashMap<(Word, u128), Word>,
     observed: Vec<Vec<Lit>>,
+    samples: Vec<u64>,
     // Exact equations for compressor outputs, in construction order.
     adders: Vec<(Lit, Lit, [Lit; 3])>,
     counters: HashMap<Lit, Vec<(Lit, Vec<Lit>)>>,
@@ -473,8 +474,7 @@ impl Logic {
                             })
                             .is_some_and(|v| v < (1u128 << len)))
                 {
-                    let mut result = cols.clone();
-                    result.truncate(width);
+                    let mut result = cols[..width.min(cols.len())].to_vec();
                     for t in a.iter().take(width).skip(len) {
                         result.push(vec![t.one]);
                     }
@@ -589,18 +589,18 @@ impl Logic {
             }
             offset += word.len();
         }
-        self.remember(&result, &terms);
+        self.remember(&result, terms);
         result
     }
 
-    fn remember(&self, out: &Word, terms: &Columns) {
+    fn remember(&self, out: &Word, terms: Columns) {
         if terms.iter().map(Vec::len).sum::<usize>() <= 8192 && out.iter().any(|b| b.one.abs() > 1)
         {
             let mut d = self.data.borrow_mut();
             if d.weights.len() < 32768 {
                 d.weights
                     .entry(out.clone())
-                    .or_insert_with(|| terms.clone());
+                    .or_insert(terms);
             }
         }
     }
@@ -609,7 +609,7 @@ impl Logic {
         let result = a[..w].to_vec();
         if a.iter().all(|b| b.known()) {
             let terms = self.columns(a, w);
-            self.remember(&result, &terms);
+            self.remember(&result, terms);
         }
         result
     }
@@ -619,9 +619,11 @@ impl Logic {
         // Equal addends carry into the next weight. This also normalizes
         // constant-multiply chains modulo the retained output width.
         for index in 0..terms.len() {
+            if terms[index].len() < 2 { continue; }
             let mut col = std::mem::take(&mut terms[index]);
             col.sort_unstable();
             let mut i = 0;
+            let mut kept = 0;
             while i < col.len() {
                 if i + 1 < col.len() && col[i] == col[i + 1] {
                     if index + 1 < terms.len() {
@@ -629,17 +631,20 @@ impl Logic {
                     }
                     i += 2;
                 } else {
-                    terms[index].push(col[i]);
+                    col[kept] = col[i];
+                    kept += 1;
                     i += 1;
                 }
             }
+            col.truncate(kept);
+            terms[index] = col;
         }
         let mut carry = vec![];
+        let mut work = vec![];
         let mut out = Vec::with_capacity(terms.len());
         for col in &mut terms {
             col.retain(|&l| l != F);
-            col.sort_unstable();
-            let mut work = std::mem::take(&mut carry);
+            std::mem::swap(&mut work, &mut carry);
             work.extend_from_slice(col);
             work.sort_unstable();
             while work.len() >= 2 {
@@ -659,13 +664,13 @@ impl Logic {
             }
             out.push(Bit::bool(work.pop().unwrap_or(F)));
         }
-        self.remember(&out, &terms);
+        self.remember(&out, terms);
         out
     }
 
     fn minus(&self, a: &[Bit], b: &[Bit]) -> (Word, Lit) {
         let mut carry = T;
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(a.len());
         for (x, y) in a.iter().zip(b) {
             let u = x.one;
             let v = -y.one;
@@ -1157,6 +1162,31 @@ impl Logic {
     pub fn snapshot(&self) -> (Vec<Op>, Vec<Vec<Lit>>) {
         let d = self.data.borrow();
         (d.ops.clone(), d.observed.clone())
+    }
+
+    // Probe only for existence of a fallthrough. Each lane represents a
+    // consistent assignment to the append-only graph. No hit proves nothing.
+    pub fn path_witness(&self, path: &[Lit]) -> bool {
+        let mut d = self.data.borrow_mut();
+        let n = d.ops.len();
+        if !(256..=131072).contains(&n) { return false; }
+        if d.samples.is_empty() { d.samples.extend_from_slice(&[0, u64::MAX]); }
+        let value = |l: Lit, samples: &[u64]| {
+            let v = samples[l.unsigned_abs() as usize];
+            if l < 0 { !v } else { v }
+        };
+        for i in d.samples.len()..n {
+            let word = match d.ops[i] {
+                Op::Input => {
+                    let h = (i as u64).wrapping_mul(0x9e3779b97f4a7c15);
+                    (h & 0xffffffff00000000) | (1 << (i & 31))
+                }
+                Op::And(a,b) => value(a, &d.samples) & value(b, &d.samples),
+                Op::Parity(a,b) => value(a, &d.samples) ^ value(b, &d.samples),
+            };
+            d.samples.push(word);
+        }
+        path.iter().fold(u64::MAX, |hits, &l| hits & value(l, &d.samples)) != 0
     }
 
     // A cheap witness can avoid expensive proof attempts. The caller still

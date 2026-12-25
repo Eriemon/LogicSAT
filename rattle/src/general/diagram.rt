@@ -13,8 +13,9 @@ struct Decision {
 
 pub struct Diagram {
     nodes: Vec<Decision>,
-    unique: HashMap<Decision, Lit>,
+    unique: Vec<Lit>,
     memo: HashMap<(Lit, Lit), Lit>,
+    stack: Vec<usize>,
     pub exhausted: bool,
 }
 
@@ -27,14 +28,26 @@ impl Diagram {
         };
         Self {
             nodes: vec![end; 2],
-            unique: HashMap::new(),
+            unique: Vec::new(),
             memo: HashMap::new(),
+            stack: Vec::new(),
             exhausted: false,
         }
     }
     pub fn input(&mut self, variable: u32) -> Lit {
         self.make(variable, F, T)
     }
+    fn slot(&self, d: Decision) -> usize {
+        let hash = (d.low as u32).wrapping_mul(0x85ebca77)
+            ^ (d.high as u32).wrapping_mul(0x9e3779b1) ^ d.variable;
+        let mask = self.unique.len()-1;
+        let mut i = (hash ^ (hash >> 16)) as usize & mask;
+        while self.unique[i] != 0 && self.nodes[self.unique[i] as usize] != d {
+            i = (i+1) & mask;
+        }
+        i
+    }
+
     fn make(&mut self, variable: u32, low: Lit, high: Lit) -> Lit {
         if low == high {
             return low;
@@ -47,16 +60,22 @@ impl Diagram {
             low,
             high,
         };
-        if let Some(l) = self.unique.get(&d) {
-            return *l;
+        if self.nodes.len() * 4 >= self.unique.len() * 3 {
+            self.unique = vec![0; (self.unique.len()*2).max(64)];
+            for i in 2..self.nodes.len() {
+                let k = self.slot(self.nodes[i]);
+                self.unique[k] = i as Lit;
+            }
         }
+        let slot = self.slot(d);
+        if self.unique[slot] != 0 { return self.unique[slot]; }
         if self.nodes.len() >= 180000 || self.memo.len() >= 700000 {
             self.exhausted = true;
             return F;
         }
         let id = self.nodes.len() as Lit;
         self.nodes.push(d);
-        self.unique.insert(d, id);
+        self.unique[slot] = id;
         id
     }
     pub fn and(&mut self, x: Lit, y: Lit) -> Lit {
@@ -69,10 +88,14 @@ impl Diagram {
         if y == T {
             return x;
         }
-        let k = (x.min(y), x.max(y));
-        if let Some(&v) = self.memo.get(&k) {
-            return v;
-        }
+        self.apply(x.min(y), x.max(y), false)
+    }
+
+    // AND keys are strictly ascending. XOR uses descending positive
+    // operands after factoring complement edges out of the operation.
+    fn apply(&mut self, x: Lit, y: Lit, parity: bool) -> Lit {
+        let k = (x, y);
+        if let Some(&v) = self.memo.get(&k) { return v; }
         let a = self.nodes[x.unsigned_abs() as usize];
         let b = self.nodes[y.unsigned_abs() as usize];
         let v = a.variable.min(b.variable);
@@ -85,8 +108,11 @@ impl Diagram {
         };
         let (a0, a1) = cof(a, x);
         let (b0, b1) = cof(b, y);
-        let low = self.and(a0, b0);
-        let high = self.and(a1, b1);
+        let (low, high) = if parity {
+            (self.xor(a0, b0), self.xor(a1, b1))
+        } else {
+            (self.and(a0, b0), self.and(a1, b1))
+        };
         let result = self.make(v, low, high);
         self.memo.insert(k, result);
         result
@@ -95,11 +121,17 @@ impl Diagram {
         -self.and(-x, -y)
     }
     pub fn xor(&mut self, x: Lit, y: Lit) -> Lit {
-        let a = self.and(x, -y);
-        let b = self.and(y, -x);
-        self.or(a, b)
+        if self.exhausted || x == y { return F; }
+        if x == -y { return T; }
+        if x.abs() == 1 { return -x*y; }
+        if y.abs() == 1 { return -y*x; }
+        let (a,b) = (x.abs(),y.abs());
+        self.apply(a.max(b), a.min(b), true) * x.signum() * y.signum()
     }
     pub fn mux(&mut self, c: Lit, t: Lit, e: Lit) -> Lit {
+        if c == T || t == e { return t; }
+        if c == F { return e; }
+        if t == -e { return self.xor(c, e); }
         let u = self.and(c, t);
         let v = self.and(-c, e);
         self.or(u, v)
@@ -108,8 +140,11 @@ impl Diagram {
     // are either primary assignments or previously proved cut relations.
     pub fn lift(&mut self, ops: &[Op], map: &mut [Lit], l: Lit) -> Option<Lit> {
         let root = l.unsigned_abs() as usize;
-        let mut stack = vec![root];
-        while let Some(i) = stack.pop() {
+        if self.exhausted { return None; }
+        if map[root] != 0 { return Some(map[root] * l.signum()); }
+        self.stack.clear();
+        self.stack.push(root);
+        while let Some(i) = self.stack.pop() {
             if self.exhausted {
                 return None;
             }
@@ -123,12 +158,12 @@ impl Diagram {
             let x = a.unsigned_abs() as usize;
             let y = b.unsigned_abs() as usize;
             if map[x] == 0 || map[y] == 0 {
-                stack.push(i);
+                self.stack.push(i);
                 if map[x] == 0 {
-                    stack.push(x);
+                    self.stack.push(x);
                 }
                 if map[y] == 0 {
-                    stack.push(y);
+                    self.stack.push(y);
                 }
                 continue;
             }
@@ -156,7 +191,7 @@ pub fn port_identity(f: &crate::general::logic::Logic, root: Lit, inputs: &crate
     if root.abs() <= 1 || !(19..=160).contains(&total) {
         return false;
     }
-    let (ops, _) = f.snapshot();
+    let ops = f.operations();
     // The same bit ordering also captures ripple carry/borrow without a
     // select port. Avoid the exponential product cones of dense datapaths.
     if ops.len() > 8000 || (inputs.values().all(|w| w.len() > 4) && ops.len() > total * 18) {
@@ -188,7 +223,7 @@ pub fn constant(
     root: Lit,
     cut: &std::collections::BTreeSet<Lit>,
 ) -> Option<bool> {
-    let (ops, _) = f.snapshot();
+    let ops = f.operations();
     if ops.len() > 180_000 {
         return None;
     }

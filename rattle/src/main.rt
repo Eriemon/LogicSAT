@@ -136,11 +136,12 @@ fn run(args: &[String]) -> Res<i32> {
         let mut abstract_graph = Graph::new();
         abstract_graph.defer_sums = true;
         let pins = inputs(&mut abstract_graph, &a, reset, false);
-        if let Ok((l,r)) = pair(&mut abstract_graph, &a, &b, &pins, &[], &[]) {
-            if mismatch(&mut abstract_graph, &l.out, &r.out) == 0 {
-                println!("s EQUIVALENT");
-                return Ok(0);
-            }
+        // A rejected construct needs the general frontend. Retrying the
+        // same limited parser with concrete adders repeats both expansions.
+        let (l, r) = pair(&mut abstract_graph, &a, &b, &pins, &[], &[])?;
+        if mismatch(&mut abstract_graph, &l.out, &r.out) == 0 {
+            println!("s EQUIVALENT");
+            return Ok(0);
         }
     }
     let mut qa = if seq { reset_state(&a, reset)? } else { Vec::new() };

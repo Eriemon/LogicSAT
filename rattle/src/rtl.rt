@@ -20,18 +20,28 @@ fn literal(s: &str) -> Res<Word> {
     Ok(number(x, n))
 }
 
-fn lex(text: &str, fault: bool) -> Res<Vec<&str>> {
+fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
     if !text.is_ascii() { return Err("non-ASCII source".into()); }
-    let mut t = Vec::with_capacity((text.len() / 4).min(4096));
+    let mut t = Vec::with_capacity((text.len() / 4).min(1024));
+    let mut name_next = false;
+    let mut selected = false;
+    let mut found = false;
     let mut on = true;
     let mut conditional = false;
     let mut had_else = false;
     let mut s = text;
     while !s.is_empty() {
         let b = s.as_bytes()[0];
-        if b.is_ascii_whitespace() { s = &s[1..]; continue; }
-        if s.starts_with("//") { s = s.split_once('\n').map_or("", |p| p.1); continue; }
-        if s.starts_with("/*") { s = s[2..].split_once("*/").ok_or("open comment")?.1; continue; }
+        if b.is_ascii_whitespace() {
+            let mut n = 1;
+            while n < s.len() && s.as_bytes()[n].is_ascii_whitespace() { n += 1; }
+            s = &s[n..];
+            continue;
+        }
+        if b == b'/' {
+            if s.starts_with("//") { s = s.split_once('\n').map_or("", |p| p.1); continue; }
+            if s.starts_with("/*") { s = s[2..].split_once("*/").ok_or("open comment")?.1; continue; }
+        }
         if b == 96 {
             let (line, tail) = s.split_once('\n').unwrap_or((s, ""));
             match line.trim() {
@@ -57,10 +67,28 @@ fn lex(text: &str, fault: bool) -> Res<Vec<&str>> {
         } else if s.len() >= 2 && matches!(&s[..2], "=="|"!="|"<="|">="|"<<"|">>"|"&&"|"||"|"~^"|"^~"|"~&"|"~|"|"**"|"++"|"--") {
             n = 2;
         }
-        if on { t.push(&s[..n]); }
+        // Retain just the selected module, but scan the complete source for
+        // duplicate definitions and directives in later modules.
+        if on {
+            let token = &s[..n];
+            if name_next {
+                name_next = false;
+                selected = token == top;
+                if selected && found { return Err("duplicate top".into()); }
+                found |= selected;
+            } else if token == "module" {
+                if selected { return Err("missing endmodule".into()); }
+                name_next = true;
+            } else if selected {
+                if token == "endmodule" { selected = false; }
+                else { t.push(token); }
+            }
+        }
         s = &s[n..];
     }
     if conditional { return Err("open conditional".into()); }
+    if !found { return Err("missing top".into()); }
+    if selected { return Err("missing endmodule".into()); }
     Ok(t)
 }
 
@@ -122,13 +150,7 @@ impl<'a> Design<'a> {
     }
 
     pub fn parse(text: &'a str, top: &str, fault: bool) -> Res<Self> {
-        let mut t = lex(text, fault)?;
-        let mut modules = t.windows(2).enumerate().filter(|(_, p)| p[0] == "module" && p[1] == top);
-        let start = modules.next().ok_or("missing top")?.0 + 2;
-        if modules.next().is_some() { return Err("duplicate top".into()); }
-        let end = t[start..].iter().position(|x| *x == "endmodule").ok_or("missing endmodule")? + start;
-        t.copy_within(start..end, 0);
-        t.truncate(end-start);
+        let t = lex(text, top, fault)?;
         let mut g = Graph::new();
         let mut p = Parser::new(&t, &mut g, &[], &[]);
         let mut ports = Vec::new();
@@ -164,6 +186,11 @@ impl<'a> Design<'a> {
         let mut state = Vec::new();
         let mut scan = body;
         while scan < t.len() {
+            // These constructs cannot be elaborated by item/stmt. Decline
+            // before building a potentially expensive graph for either side.
+            if matches!(t[scan], "function"|"casez"|"casex"|"%"|"/") {
+                return Err("requires general elaboration".into());
+            }
             if t[scan] == "always" && t.get(scan + 2) == Some(&"(") && t.get(scan + 3) == Some(&"posedge") {
                 let c = *t.get(scan + 4).ok_or("missing clock")?;
                 if !clock.is_empty() || !ports.contains(&(c, 1)) { return Err("expected one clock".into()); }
@@ -215,23 +242,28 @@ impl<'a> Design<'a> {
 
     pub fn frame(&self, g: &mut Graph, input: &[Word], q: &[Word]) -> Res<Frame> {
         let mut p = Parser::new(&self.t, g, q, &self.names);
+        p.vars.reserve(self.header.len());
         let mut index = 0;
         for v in &self.header {
-            p.declare(v.name, v.kind, v.size, 1, v.reg, false)?;
-            let slot = p.vars.last_mut().unwrap();
-            if v.kind == "input" {
-                slot.bits = input[index].clone();
-                index += 1;
-            } else if matches!(v.kind, "parameter"|"signed_parameter") {
-                slot.bits = v.bits.clone();
+            // Port uniqueness and widths were checked by parse. Only
+            // clocked outputs still need binding to this frame's state.
+            if self.names.contains(&v.name) {
+                p.declare(v.name, v.kind, v.size, 1, v.reg, false)?;
+                continue;
             }
+            let mut slot = v.clone();
+            if v.kind == "input" {
+                slot.bits.copy_from_slice(&input[index]);
+                index += 1;
+            }
+            p.vars.push(slot);
         }
         p.i = self.body;
         p.clock = self.clock;
         while p.i < p.t.len() { p.item(false)?; }
         if p.g.witness(p.invalid)?.is_some() { return Err("possible out-of-bounds read".into()); }
-        let mut out = Vec::new();
-        let mut next = Vec::new();
+        let mut out = Vec::with_capacity(self.outputs.len());
+        let mut next = Vec::with_capacity(q.len());
         for v in p.vars {
             if v.state {
                 if v.driver == 0 { return Err("undriven register".into()); }
@@ -736,6 +768,13 @@ impl<'a, 'b> Parser<'a, 'b> {
             b.driver = self.driver;
             b.nba |= a.nba;
             let (x, y) = if b.state { (&a.next, &mut b.next) } else { (&a.bits, &mut b.bits) };
+            if x == y { continue; }
+            if s > 1 && x.len() >= 8 {
+                if let Some(sum) = self.g.enabled_add(s, x, y) {
+                    *y = sum;
+                    continue;
+                }
+            }
             for (&l, r) in x.iter().zip(y) {
                 if s == 1 { *r = l; }
                 else if s != 0 {
@@ -801,6 +840,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.guard = parent;
             for (s, yes) in cases { self.merge(&yes, s); }
         } else if self.take("for") {
+            let scope = self.vars.len();
             let (k, end) = self.loop_header("integer")?;
             let body = self.i;
             for j in 0..end {
@@ -810,13 +850,16 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.vars[k].bits.fill(UNKNOWN);
             self.vars[k].driver = 0;
+            self.vars.truncate(scope);
         } else { self.assign(false)?; }
         Ok(())
     }
 
     fn loop_header(&mut self, kind: &str) -> Res<(usize, usize)> {
         self.eat("(")?;
+        let local = kind == "integer" && (self.take("int") || self.take("integer"));
         let name = self.pop()?;
+        if local { self.declare(name, "integer", 32, 1, true, false)?; }
         let k = self.find(name)?;
         if self.vars[k].kind != kind || self.vars[k].driver != 0 { return Err("loop variable".into()); }
         self.eat("=")?;
@@ -827,10 +870,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         let end = width(self.pop()?.parse().map_err(|_| "loop limit")?)?;
         self.eat(";")?;
         self.eat(name)?;
-        self.eat("=")?;
-        self.eat(name)?;
-        self.eat("+")?;
-        self.eat("1")?;
+        if !self.take("++") {
+            self.eat("=")?;
+            self.eat(name)?;
+            self.eat("+")?;
+            self.eat("1")?;
+        }
         self.eat(")")?;
         self.vars[k].driver = self.driver;
         Ok((k, end))

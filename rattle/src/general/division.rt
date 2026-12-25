@@ -27,7 +27,7 @@ fn non_restoring(f: &Logic, a: &Word, d: &Word) -> (Word, Word) {
 
 fn subtract(dd: &mut Diagram, x: &[Lit], y: &[Lit]) -> (Vec<Lit>, Lit) {
     let mut borrow = F;
-    let mut result = vec![];
+    let mut result = Vec::with_capacity(x.len());
     for (&a, &b) in x.iter().zip(y) {
         let p = dd.xor(a, b);
         result.push(dd.xor(p, borrow));
@@ -45,45 +45,63 @@ struct Target<'a> {
     cuts: Vec<Vec<Vec<Lit>>>,
 }
 
+// Only ideal arithmetic is shared across boundaries. The actual circuit
+// roots and constraints are derived afresh at every stage.
+struct Step {
+    prior: Vec<Lit>,
+    guard: Lit,
+    quotient: Vec<Lit>,
+    remainder: Vec<Lit>,
+}
+
+impl Step {
+    fn new(dd: &mut Diagram, n: usize, m: usize, stride: usize, initial: bool) -> Self {
+        let mut d = Vec::with_capacity(m+1);
+        let mut prior = Vec::with_capacity(m);
+        for i in 0..m {
+            d.push(dd.input((n + 2*i) as u32));
+            prior.push(if initial { F } else { dd.input((n + 2*i + 1) as u32) });
+        }
+        let (_, guard) = subtract(dd, &prior, &d);
+        d.push(F);
+        let mut r = prior.clone();
+        let mut quotient = vec![F; stride];
+        for j in (0..stride).rev() {
+            r.insert(0, dd.input(j as u32));
+            let (sub, borrow) = subtract(dd, &r, &d);
+            quotient[j] = -borrow;
+            r = (0..m).map(|i| dd.mux(borrow, r[i], sub[i])).collect();
+        }
+        Self { prior, guard, quotient, remainder: r }
+    }
+}
+
 impl Target<'_> {
     // At entry the low bits of the preceding cut denote R, 0 <= R < D.
-    // The outgoing digit and remainder must equal the restoring recurrence
-    // for every D>0 and every such R, including unreachable input combinations.
     fn stage(
         &self,
         dd: &mut Diagram,
+        map: &mut [Lit],
+        step: &Step,
         prior: &[Lit],
         end: usize,
-        stride: usize,
     ) -> Option<Vec<Lit>> {
-        let m = self.divisor.len();
         let n = self.dividend.len();
-        let mut map = vec![0; self.ops.len()];
+        map.fill(0);
         map[1] = T;
-        let mut input = vec![];
+        // Rotate the dividend by end positions, using one conditional
+        // subtraction since i + end is strictly less than 2*n.
         for (i, b) in self.dividend.iter().enumerate() {
-            // A bijection on all dividend bits, so the current digit always
-            // occupies the same variables without identifying distinct bits.
-            let l = dd.input(((i + end) % n) as u32);
-            map[b.one as usize] = l;
-            input.push(l);
+            let pos = i + end;
+            map[b.one as usize] = dd.input((if pos >= n { pos-n } else { pos }) as u32);
         }
-        let mut d = vec![];
-        let mut r = vec![];
         for (i, b) in self.divisor.iter().enumerate() {
-            let l = dd.input((n + 2 * i) as u32);
-            map[b.one as usize] = l;
-            d.push(l);
-            r.push(if prior.is_empty() {
-                F
-            } else {
-                dd.input((n + 2 * i + 1) as u32)
-            });
+            map[b.one as usize] = dd.input((n + 2*i) as u32);
         }
-        let (_, mut guard) = subtract(dd, &r, &d);
+        let mut guard = step.guard;
         for (i, &node) in prior.iter().enumerate() {
             let index = node.unsigned_abs() as usize;
-            let v = r.get(i).copied().unwrap_or(F) * node.signum();
+            let v = step.prior.get(i).copied().unwrap_or(F) * node.signum();
             if map[index] == 0 {
                 map[index] = v;
             } else {
@@ -94,17 +112,13 @@ impl Target<'_> {
         if guard == F {
             return None;
         }
-        d.push(F);
-        for j in (n - end..n - end + stride).rev() {
-            r.insert(0, input[j]);
-            let (sub, borrow) = subtract(dd, &r, &d);
-            let real = dd.lift(self.ops, &mut map, self.quotient[j].one)?;
-            if !dd.implies_equal(guard, real, -borrow) {
-                return None;
-            }
-            r = (0..m).map(|i| dd.mux(borrow, r[i], sub[i])).collect();
+        for (j, &expected) in step.quotient.iter().enumerate() {
+            let real = dd.lift(self.ops, map, self.quotient[n-end+j].one)?;
+            if !dd.implies_equal(guard, real, expected) { return None; }
         }
-        let terminal: Vec<_> = self.remainder.iter().map(|b| b.one).collect();
+        let terminal: Vec<_> = if end == n {
+            self.remainder.iter().map(|b| b.one).collect()
+        } else { Vec::new() };
         let candidates = if end == n {
             std::slice::from_ref(&terminal)
         } else {
@@ -112,8 +126,8 @@ impl Target<'_> {
         };
         'words: for word in candidates {
             for (j, &l) in word.iter().enumerate() {
-                let actual = dd.lift(self.ops, &mut map, l)?;
-                if !dd.implies_equal(guard, actual, r.get(j).copied().unwrap_or(F)) {
+                let actual = dd.lift(self.ops, map, l)?;
+                if !dd.implies_equal(guard, actual, step.remainder.get(j).copied().unwrap_or(F)) {
                     continue 'words;
                 }
             }
@@ -134,14 +148,21 @@ impl Target<'_> {
             // Reuse canonical nodes and exact operations, never the prior
             // stage's graph-to-variable map or a previous proof outcome.
             let mut dd = Diagram::new();
+            let m = self.divisor.len();
+            let mut map = vec![0; self.ops.len()];
+            let mut step = Step::new(&mut dd, n, m, stride, true);
             for i in (stride..=n).step_by(stride) {
                 if deadline.is_some_and(|t| Instant::now() >= t) {
                     return None;
                 }
-                let mut answer = self.stage(&mut dd, &cut, i, stride);
+                if i == stride*2 {
+                    step = Step::new(&mut dd, n, m, stride, false);
+                }
+                let mut answer = self.stage(&mut dd, &mut map, &step, &cut, i);
                 if dd.exhausted {
                     dd = Diagram::new();
-                    answer = self.stage(&mut dd, &cut, i, stride);
+                    step = Step::new(&mut dd, n, m, stride, i == stride);
+                    answer = self.stage(&mut dd, &mut map, &step, &cut, i);
                 }
                 let Some(next) = answer else {
                     break;

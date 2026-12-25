@@ -2,6 +2,11 @@ use std::collections::HashMap;
 
 pub type Word = Vec<u32>;
 
+const LANES: [u64; 6] = [
+    0xaaaaaaaaaaaaaaaa, 0xcccccccccccccccc, 0xf0f0f0f0f0f0f0f0,
+    0xff00ff00ff00ff00, 0xffff0000ffff0000, 0xffffffff00000000,
+];
+
 // A literal is twice its node index, with a complemented low bit.
 #[derive(Default)]
 pub struct Graph {
@@ -113,7 +118,20 @@ impl Graph {
     }
 
     pub fn select(&mut self, s: u32, a: &[u32], b: &[u32]) -> Word {
+        if s == 1 || a == b { return a.to_vec(); }
+        if s == 0 { return b.to_vec(); }
         a.iter().zip(b).map(|(&x, &y)| self.mux(s, x, y)).collect()
+    }
+
+    // For an exact full-width accumulator, s ? (a+b) : a equals
+    // a + (s ? b : 0) modulo 2^n. Never match slices or widened results.
+    pub fn enabled_add(&mut self, s: u32, sum: &[u32], old: &[u32]) -> Option<Word> {
+        let (result, a, b, _) = self.sums.last()?;
+        if result.as_slice() != sum { return None; }
+        let delta = if a.as_slice() == old { b } else if b.as_slice() == old { a } else { return None };
+        let mut gated = delta.clone();
+        for bit in &mut gated { *bit = self.and(s, *bit); }
+        Some(self.add(old, &gated, false))
     }
 
     pub fn any(&mut self, x: &[u32]) -> u32 {
@@ -196,7 +214,9 @@ impl Graph {
             c = self.mux(p, c, a.min(b));
         }
         if !sub && sum != x && sum != y {
-            if c > 1 { self.sums.push((sum.clone(), x.to_vec(), y.to_vec(), c)); }
+            if c > 1 || (x.len() >= 8 && sum.iter().any(|&b| b > 1)) {
+                self.sums.push((sum.clone(), x.to_vec(), y.to_vec(), c));
+            }
             if x.len() >= 8 { self.remember_sum(&sum, x, y); }
         }
         sum
@@ -248,6 +268,35 @@ impl Graph {
         bits
     }
 
+    // A small difference cone often depends only on signs or carry bits.
+    // Treating its boundary as free over-approximates all real assignments.
+    // Only an identically false result is conclusive.
+    fn local_zero(&self, root: u32, bits: &mut [u64]) -> bool {
+        let mut cut = vec![(root/2) as usize];
+        let mut order = Vec::with_capacity(32);
+        while order.len() < 32 && cut.len() < LANES.len() {
+            let mut next = None;
+            for &i in &cut {
+                if self.nodes[i].0 != 0 && next.is_none_or(|n| n < i) { next = Some(i); }
+            }
+            let Some(i) = next else { break };
+            let (_, a, b) = self.nodes[i];
+            cut.retain(|&j| j != i);
+            for input in [a, b] {
+                let j = (input/2) as usize;
+                if j != 0 && !cut.contains(&j) { cut.push(j); }
+            }
+            order.push(i);
+        }
+        for (k, &j) in cut.iter().enumerate() { bits[j] = LANES[k]; }
+        for &i in order.iter().rev() {
+            let (op, a, b) = self.nodes[i];
+            let (x,y) = (read(bits,a),read(bits,b));
+            bits[i] = if op == 1 { x & y } else { x ^ y };
+        }
+        read(bits, root) == 0
+    }
+
     // A sample can only establish a difference. Equality needs an exact zero root.
     pub fn witness(&self, root: u32) -> Result<Option<Vec<u64>>, String> {
         if root == 0 { return Ok(None); }
@@ -255,11 +304,9 @@ impl Graph {
         if self.inputs <= 13 {
             let mut input = vec![0u64; self.inputs];
             let mut bits = vec![0; self.nodes.len()];
-            let lanes = [0xaaaaaaaaaaaaaaaau64, 0xcccccccccccccccc, 0xf0f0f0f0f0f0f0f0,
-                         0xff00ff00ff00ff00, 0xffff0000ffff0000, 0xffffffff00000000];
             for base in (0..(1usize << self.inputs)).step_by(64) {
                 for (i, x) in input.iter_mut().enumerate() {
-                    *x = if i < 6 { lanes[i] } else if (base >> i) & 1 != 0 { u64::MAX } else { 0 };
+                    *x = if i < 6 { LANES[i] } else if (base >> i) & 1 != 0 { u64::MAX } else { 0 };
                 }
                 self.evaluate(&input, &mut bits);
                 let hits = read(&bits, root);
@@ -279,7 +326,8 @@ impl Graph {
             let pattern = 1 | (1 << (1 + i % 31)) | (self.patterns[i] << 32);
             input.push((seed & !0x0000ffffffffffff) | pattern);
         }
-        let hits = read(&self.simulate(&input), root);
+        let mut bits = self.simulate(&input);
+        let hits = read(&bits, root);
         if hits != 0 {
             // Prefer an individual-bit probe to the all-ones corner. Both
             // are genuine witnesses, but the former needs fewer deletions.
@@ -288,6 +336,7 @@ impl Graph {
             for x in &mut input { *x = (*x >> k) & 1; }
             return Ok(Some(input));
         }
+        if self.local_zero(root, &mut bits) { return Ok(None); }
         // Arithmetic proofs can close wide cones without exploring a BDD
         // or learning thousands of clauses before starting the same work again.
         if self.inputs >= 24 && self.nodes.len() > 400 && self.terms.len() >= 4 {
@@ -364,11 +413,14 @@ impl Bdd {
         if lo == hi { return Ok(lo); }
         let sign = lo & 1;
         let key = (var, lo ^ sign, hi ^ sign);
-        if let Some(&id) = self.unique.get(&key) { return Ok(id ^ sign); }
+        let entry = match self.unique.entry(key) {
+            std::collections::hash_map::Entry::Occupied(hit) => return Ok(*hit.get() ^ sign),
+            std::collections::hash_map::Entry::Vacant(slot) => slot,
+        };
         if self.nodes.len() >= 8192 { return Err("BDD node limit".into()); }
         let id = self.nodes.len() as u32 * 2;
         self.nodes.push(key);
-        self.unique.insert(key, id);
+        entry.insert(id);
         Ok(id ^ sign)
     }
 

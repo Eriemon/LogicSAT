@@ -311,6 +311,57 @@ struct Eval<'a, 'b> {
     level: usize,
 }
 
+// Generate indices are substituted as plain decimal tokens. Fold only
+// self-determined expressions whose intermediates fit positive signed int.
+// Sized literals, offsets below zero and symbolic expressions keep the
+// full HDL width/sign rules.
+fn decimal_index(e: &Expr, predicate: bool) -> Option<u32> {
+    match e {
+        Expr::Id(raw) if raw.as_bytes().first()?.is_ascii_digit() => {
+            raw.parse::<u32>().ok().filter(|&v| v <= i32::MAX as u32)
+        }
+        Expr::Binary(op, a, b) => {
+            // Comparisons are one bit. Never treat their result as a
+            // 32-bit addend, even when both sides happen to be constants.
+            if !predicate && !matches!(op.as_str(), "+"|"-"|"*") { return None; }
+            let boolean = matches!(op.as_str(), "&&"|"||");
+            let x = decimal_index(a, boolean)?;
+            let y = decimal_index(b, boolean)?;
+            let v = match op.as_str() {
+                "+" => x.checked_add(y)?,
+                "-" => x.checked_sub(y)?,
+                "*" => x.checked_mul(y)?,
+                "<" => (x < y) as u32,
+                "<=" => (x <= y) as u32,
+                ">" => (x > y) as u32,
+                ">=" => (x >= y) as u32,
+                "==" => (x == y) as u32,
+                "!=" => (x != y) as u32,
+                "&&" => (x != 0 && y != 0) as u32,
+                "||" => (x != 0 || y != 0) as u32,
+                _ => return None,
+            };
+            (v <= i32::MAX as u32).then_some(v)
+        }
+        _ => None,
+    }
+}
+
+// Only a single expression with no nested calls can safely omit the
+// caller's signal table. All free names must resolve in the local scope.
+fn local_only(e: &Expr, widths: &Widths) -> bool {
+    let local = |arg: &Expr| local_only(arg, widths);
+    match e {
+        Expr::Id(n) => widths.contains_key(n) || n.starts_with(|c: char| c.is_ascii_digit() || c == '\''),
+        Expr::Unary(_, x) => local(x),
+        Expr::Binary(_, x, y) | Expr::Repeat(x, y) => local(x) && local(y),
+        Expr::Choice(c, x, y) => local(c) && local(x) && local(y),
+        Expr::Slice(x, i, r) => local(x) && local(i) && r.as_ref().is_none_or(|(_, b)| local(b)),
+        Expr::Join(parts) => parts.iter().all(local),
+        Expr::Call(..) => false,
+    }
+}
+
 pub fn static_value(lib: &Library, module: &Module, f: &Logic, e: &Expr) -> Res<usize> {
     let empty = Design {
         lib,
@@ -361,6 +412,7 @@ fn varname(name: &str, i: isize) -> String {
 
 impl<'a, 'b> Eval<'a, 'b> {
     fn index(&self, e: &Expr, s: &State) -> Res<usize> {
+        if let Some(v) = decimal_index(e, true) { return Ok(v as usize); }
         let v = self.eval(e, s, 0)?;
         integer(&v)
             .and_then(|v| v.try_into().ok())
@@ -368,6 +420,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     fn bound(&self, e: &Expr, s: &State) -> Res<isize> {
+        if let Some(v) = decimal_index(e, true) { return Ok(v as isize); }
         let w = self.eval(e, s, 0)?;
         let v = integer(&w).ok_or("non-constant bound")?;
         if w.len() == 32 {
@@ -486,13 +539,18 @@ impl<'a, 'b> Eval<'a, 'b> {
         if let Expr::Slice(parent, sub, range) = e {
             if let Expr::Slice(base, row, None) = &**parent {
                 if let Expr::Id(name) = &**base {
-                    if s.arrays.contains_key(name) && integer(&self.eval(row, s, 0)?).is_some() {
-                        let id = varname(name, self.index(row, s)? as isize);
+                    if s.arrays.contains_key(name) {
+                        let r = if let Some(v) = decimal_index(row, true) {
+                            v as isize
+                        } else {
+                            let Some(v) = integer(&self.eval(row, s, 0)?) else { return Ok(None); };
+                            usize::try_from(v).map_err(|_| "non-constant range or index")? as isize
+                        };
+                        let id = varname(name, r);
                         if let Some((lo, hi)) = s.arrays.get(name) {
                             if let Some(&(first, last)) = s.arrays.get(&varname(name, *lo)) {
                                 // An intermediate row alone cannot determine the
                                 // address when column arithmetic crosses a row.
-                                let r = self.index(row, s)? as isize;
                                 if r < *lo
                                     || r > *hi
                                     || !self
@@ -1372,23 +1430,28 @@ impl<'a, 'b> Eval<'a, 'b> {
                         };
                         // Only the prefix above may be reused across calls. Read
                         // free module signals in the current frame after the prefix.
-                        for (key, value) in s.vars.iter() {
-                            if !local.widths.contains_key(key) {
-                                local.widths.insert(key.clone(), value.len());
-                                local.vars.insert(key.clone(), value.clone());
-                                if s.signed.contains(key) {
-                                    local.signed.insert(key.clone());
-                                }
-                                if let Some(bounds) = s.offsets.get(key) {
-                                    local.offsets.insert(key.clone(), *bounds);
+                        let closed = matches!(&steps[first..],
+                            [Action::Assign(Expr::Id(dst), rhs, false)]
+                            if dst == name && local_only(rhs, &local.widths));
+                        if !closed {
+                            for (key, value) in s.vars.iter() {
+                                if !local.widths.contains_key(key) {
+                                    local.widths.insert(key.clone(), value.len());
+                                    local.vars.insert(key.clone(), value.clone());
+                                    if s.signed.contains(key) {
+                                        local.signed.insert(key.clone());
+                                    }
+                                    if let Some(bounds) = s.offsets.get(key) {
+                                        local.offsets.insert(key.clone(), *bounds);
+                                    }
                                 }
                             }
-                        }
-                        for (id, bounds) in s.arrays.iter() {
-                            if !local.widths.contains_key(id) && !local.arrays.contains_key(id) {
-                                local.arrays.insert(id.clone(), *bounds);
-                                if s.signed.contains(id) {
-                                    local.signed.insert(id.clone());
+                            for (id, bounds) in s.arrays.iter() {
+                                if !local.widths.contains_key(id) && !local.arrays.contains_key(id) {
+                                    local.arrays.insert(id.clone(), *bounds);
+                                    if s.signed.contains(id) {
+                                        local.signed.insert(id.clone());
+                                    }
                                 }
                             }
                         }
@@ -1766,16 +1829,18 @@ impl<'a, 'b> Eval<'a, 'b> {
                 {
                     let mut path = s.path.clone();
                     path.push(-test.one);
-                    let (n, db) = f.formula(&path);
-                    if matches!(
-                        crate::general::sat::checked(
-                            n,
-                            &db,
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(50))
-                        )?,
-                        crate::general::sat::Verdict::Refuted(_)
-                    ) {
-                        return self.execute(yes, s, false);
+                    if !f.path_witness(&path) {
+                        let (n, db) = f.formula(&path);
+                        if matches!(
+                            crate::general::sat::checked(
+                                n,
+                                &db,
+                                Some(std::time::Instant::now() + std::time::Duration::from_millis(50))
+                            )?,
+                            crate::general::sat::Verdict::Refuted(_)
+                        ) {
+                            return self.execute(yes, s, false);
+                        }
                     }
                 }
                 let mut high = s.clone();
@@ -1804,6 +1869,8 @@ impl<'a, 'b> Eval<'a, 'b> {
                                     l
                                 } else if l.one == 0 || r.one == 0 {
                                     Bit { one: 0, zero: 0 }
+                                } else if mask.known() && l.known() && r.known() {
+                                    Bit::bool(f.select(mask, l.one, r.one))
                                 } else {
                                     f.mux(mask, &[l], &[r])[0]
                                 });
