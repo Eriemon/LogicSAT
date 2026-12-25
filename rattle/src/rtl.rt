@@ -22,7 +22,7 @@ fn literal(s: &str) -> Res<Word> {
 
 fn lex(text: &str, fault: bool) -> Res<Vec<&str>> {
     if !text.is_ascii() { return Err("non-ASCII source".into()); }
-    let mut t = Vec::new();
+    let mut t = Vec::with_capacity((text.len() / 4).min(4096));
     let mut on = true;
     let mut conditional = false;
     let mut had_else = false;
@@ -117,13 +117,18 @@ fn id(s: &str) -> bool {
 }
 
 impl<'a> Design<'a> {
+    pub fn generated(&self) -> bool {
+        self.t[self.body..].contains(&"generate")
+    }
+
     pub fn parse(text: &'a str, top: &str, fault: bool) -> Res<Self> {
-        let tokens = lex(text, fault)?;
-        let mut modules = tokens.windows(2).enumerate().filter(|(_, p)| p[0] == "module" && p[1] == top);
+        let mut t = lex(text, fault)?;
+        let mut modules = t.windows(2).enumerate().filter(|(_, p)| p[0] == "module" && p[1] == top);
         let start = modules.next().ok_or("missing top")?.0 + 2;
         if modules.next().is_some() { return Err("duplicate top".into()); }
-        let end = tokens[start..].iter().position(|x| *x == "endmodule").ok_or("missing endmodule")? + start;
-        let t = tokens[start..end].to_vec();
+        let end = t[start..].iter().position(|x| *x == "endmodule").ok_or("missing endmodule")? + start;
+        t.copy_within(start..end, 0);
+        t.truncate(end-start);
         let mut g = Graph::new();
         let mut p = Parser::new(&t, &mut g, &[], &[]);
         let mut ports = Vec::new();
@@ -145,7 +150,7 @@ impl<'a> Design<'a> {
                 n = p.range(false)?;
             }
             let name = p.pop()?;
-            if dir.is_empty() || !id(name) || p.find(name).is_ok() { return Err("invalid port".into()); }
+            if dir.is_empty() { return Err("invalid port".into()); }
             if dir == "input" { ports.push((name, n)); } else { outputs.push((name, n)); }
             p.declare(name, dir, n, 1, reg, false)?;
             if !p.take(",") { break; }
@@ -188,7 +193,7 @@ impl<'a> Design<'a> {
         for v in &p.vars {
             if state.contains(&v.name) { shape.push(v.size); }
         }
-        while p.i < t.len() {
+        while !state.is_empty() && p.i < t.len() {
             if matches!(p.peek(), "reg"|"logic") {
                 p.i += 1;
                 let size = p.range(false)?;
@@ -227,14 +232,14 @@ impl<'a> Design<'a> {
         if p.g.witness(p.invalid)?.is_some() { return Err("possible out-of-bounds read".into()); }
         let mut out = Vec::new();
         let mut next = Vec::new();
-        for v in &p.vars {
+        for v in p.vars {
             if v.state {
                 if v.driver == 0 { return Err("undriven register".into()); }
-                next.push(v.next.clone());
+                next.push(v.next);
             }
             if v.kind == "output" {
                 if v.bits.contains(&UNKNOWN) { return Err(format!("incomplete output {}", v.name)); }
-                out.push(v.bits.clone());
+                out.push(v.bits);
             }
         }
         if next.len() != q.len() { return Err("state shape".into()); }
@@ -372,17 +377,19 @@ impl<'a> Expr<'a> {
         }
     }
 
-    fn eval(&self, g: &mut Graph, context: usize) -> Word {
+    fn eval(&mut self, g: &mut Graph, context: usize) -> Word {
         let n = self.n.max(context);
         let mut r = self.compute(g, n);
         r.resize(n, 0);
         r
     }
 
-    fn compute(&self, g: &mut Graph, n: usize) -> Word {
+    fn compute(&mut self, g: &mut Graph, n: usize) -> Word {
         let op = self.op;
-        let args = &self.args;
-        if op.is_empty() || op == "decimal" { return self.bits.clone(); }
+        let args = &mut self.args;
+        // The expression tree is evaluated once. Keep widths and operator
+        // tags for signedness, but transfer ownership of leaf words.
+        if op.is_empty() || op == "decimal" { return std::mem::take(&mut self.bits); }
         if op == "?" {
             let c = args[0].eval(g, 0);
             let s = g.any(&c);
@@ -413,6 +420,17 @@ impl<'a> Expr<'a> {
         if cmp && args[0].signed() && args[1].signed() {
             a[m-1] ^= 1;
             b[m-1] ^= 1;
+        }
+        // Constant loop indices do not need a multiplier tree or ripple adder.
+        if n <= 64 && matches!(op, "+"|"-"|"*") {
+            if let (Some(x), Some(y)) = (value(&a), value(&b)) {
+                let v = match op {
+                    "+" => x.wrapping_add(y),
+                    "-" => x.wrapping_sub(y),
+                    _ => x.wrapping_mul(y),
+                };
+                return number(v as u64, n);
+            }
         }
         match op {
             "+"|"-" => g.add(&a, &b, op == "-"),
@@ -500,7 +518,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn declare(&mut self, name: &'a str, kind: &'a str, size: usize, count: usize, reg: bool, array: bool) -> Res<()> {
-        if !id(name) || self.find(name).is_ok() { return Err(format!("bad declaration {}", name)); }
+        if !id(name) || self.vars.iter().any(|v| v.name == name) { return Err(format!("bad declaration {}", name)); }
         let state = self.state.contains(&name);
         let bits = if state {
             if !reg || kind == "input" || kind == "integer" { return Err("invalid state".into()); }
@@ -514,7 +532,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn expression(&mut self, n: usize) -> Res<Word> {
-        let expr = self.expr(1)?;
+        let mut expr = self.expr(1)?;
         let mut x = expr.eval(self.g, n);
         if n > 0 { x.truncate(n); }
         Ok(x)
@@ -565,14 +583,21 @@ impl<'a, 'b> Parser<'a, 'b> {
                     return Err("internal read outside sensitivity list".into());
                 }
                 let signed = matches!(v.kind, "integer"|"genvar"|"signed_parameter") && self.peek() != "[";
-                let (n, parts) = self.parts(k, true)?;
-                let mut r = vec![0; n];
-                for (offset, en) in parts {
-                    if en == 0 { continue; }
-                    let source = &self.vars[k].bits[offset..offset+n];
-                    if source.contains(&UNKNOWN) { return Err(format!("read before assignment {}", tok)); }
-                    r = self.g.select(en, source, &r);
-                }
+                let r = if !v.array && self.peek() != "[" {
+                    if v.bits.contains(&UNKNOWN) { return Err(format!("read before assignment {}", tok)); }
+                    v.bits.clone()
+                } else {
+                    let (n, parts) = self.parts(k, true)?;
+                    let mut r = vec![0; n];
+                    for (offset, en) in parts {
+                        if en == 0 { continue; }
+                        let source = &self.vars[k].bits[offset..offset+n];
+                        if source.contains(&UNKNOWN) { return Err(format!("read before assignment {}", tok)); }
+                        if en == 1 { r.copy_from_slice(source); }
+                        else { r = self.g.select(en, source, &r); }
+                    }
+                    r
+                };
                 let mut x = Expr::leaf(r);
                 if signed { x.op = "decimal"; }
                 x

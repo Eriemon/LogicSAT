@@ -6,11 +6,14 @@ pub type Word = Vec<u32>;
 #[derive(Default)]
 pub struct Graph {
     nodes: Vec<(u32, u32, u32)>,
-    unique: HashMap<(u32, u32, u32), u32>,
+    // Nonzero node numbers reference the full key already held in nodes.
+    unique: Vec<u32>,
     pub inputs: usize,
     patterns: Vec<u64>,
     sums: Vec<(Word, Word, Word, u32)>,
-    terms: HashMap<Word, Vec<Word>>,
+    terms: HashMap<Word, Vec<u32>>,
+    atoms: HashMap<Word, u32>,
+    pub defer_sums: bool,
 }
 
 pub fn number(x: u64, n: usize) -> Word {
@@ -47,13 +50,37 @@ impl Graph {
         id
     }
 
+    #[inline]
+    fn slot(&self, key: (u32, u32, u32)) -> usize {
+        let (op, a, b) = key;
+        let h = a.wrapping_mul(0x9e3779b1) ^ b.wrapping_mul(0x85ebca77) ^ op;
+        let mask = self.unique.len() - 1;
+        let mut i = (h ^ (h >> 16)) as usize & mask;
+        while self.unique[i] != 0 && self.nodes[self.unique[i] as usize] != key {
+            i = (i+1) & mask;
+        }
+        i
+    }
+
     fn gate(&mut self, op: u32, a: u32, b: u32) -> u32 {
+        // Keep at least one empty slot, including for the very first gate.
+        if (self.nodes.len() - self.inputs) * 4 >= self.unique.len() * 3 {
+            self.unique = vec![0; (self.unique.len() * 2).max(64)];
+            for i in 1..self.nodes.len() {
+                if self.nodes[i].0 != 0 {
+                    let slot = self.slot(self.nodes[i]);
+                    self.unique[slot] = i as u32;
+                }
+            }
+        }
         let key = (op, a.min(b), a.max(b));
-        if let Some(&id) = self.unique.get(&key) { return id; }
-        let id = self.nodes.len() as u32 * 2;
+        let slot = self.slot(key);
+        let old = self.unique[slot];
+        if old != 0 { return old * 2; }
+        let id = self.nodes.len() as u32;
         self.nodes.push(key);
-        self.unique.insert(key, id);
-        id
+        self.unique[slot] = id;
+        id * 2
     }
 
     pub fn and(&mut self, a: u32, b: u32) -> u32 {
@@ -122,7 +149,42 @@ impl Graph {
         c
     }
 
+    // Expand only exact full-width sums. Atom IDs are assigned after
+    // comparing the entire operand; equal hashes alone never suffice.
+    fn remember_sum(&mut self, sum: &[u32], x: &[u32], y: &[u32]) {
+        if self.terms.contains_key(sum) { return; }
+        let mut terms = Vec::new();
+        for operand in [x, y] {
+            if let Some(old) = self.terms.get(operand) {
+                terms.extend_from_slice(old);
+            } else {
+                let id = match self.atoms.get(operand) {
+                    Some(&i) => i,
+                    None => {
+                        let i = self.atoms.len() as u32;
+                        self.atoms.insert(operand.to_vec(), i);
+                        i
+                    }
+                };
+                terms.push(id);
+            }
+        }
+        if terms.len() <= 64 {
+            terms.sort_unstable();
+            self.terms.insert(sum.to_vec(), terms);
+        }
+    }
+
     pub fn add(&mut self, x: &[u32], y: &[u32], sub: bool) -> Word {
+        if !sub && x.len() >= 8 {
+            if y.iter().all(|&b| b == 0) { return x.to_vec(); }
+            if x.iter().all(|&b| b == 0) { return y.to_vec(); }
+            if self.defer_sums && (x.iter().any(|&b| b > 1) || y.iter().any(|&b| b > 1)) {
+                let sum: Word = (0..x.len()).map(|_| self.input()).collect();
+                self.remember_sum(&sum, x, y);
+                return sum;
+            }
+        }
         let mut c = sub as u32;
         let mut sum = Vec::with_capacity(x.len());
         for (&a, &bit) in x.iter().zip(y) {
@@ -135,19 +197,7 @@ impl Graph {
         }
         if !sub && sum != x && sum != y {
             if c > 1 { self.sums.push((sum.clone(), x.to_vec(), y.to_vec(), c)); }
-            // Equality of full-width multisets proves equality modulo 2^n.
-            if x.len() >= 8 && !self.terms.contains_key(&sum) {
-                let mut terms = Vec::new();
-                for operand in [x, y] {
-                    if let Some(old) = self.terms.get(operand) {
-                        terms.extend_from_slice(old);
-                    } else { terms.push(operand.to_vec()); }
-                }
-                if terms.len() <= 64 {
-                    terms.sort_unstable();
-                    self.terms.insert(sum.clone(), terms);
-                }
-            }
+            if x.len() >= 8 { self.remember_sum(&sum, x, y); }
         }
         sum
     }
@@ -201,6 +251,7 @@ impl Graph {
     // A sample can only establish a difference. Equality needs an exact zero root.
     pub fn witness(&self, root: u32) -> Result<Option<Vec<u64>>, String> {
         if root == 0 { return Ok(None); }
+        if self.defer_sums { return Err("deferred sums require concrete replay".into()); }
         if self.inputs <= 13 {
             let mut input = vec![0u64; self.inputs];
             let mut bits = vec![0; self.nodes.len()];
@@ -230,7 +281,10 @@ impl Graph {
         }
         let hits = read(&self.simulate(&input), root);
         if hits != 0 {
-            let k = hits.trailing_zeros();
+            // Prefer an individual-bit probe to the all-ones corner. Both
+            // are genuine witnesses, but the former needs fewer deletions.
+            let sparse = hits & 0xfffffffe;
+            let k = if sparse != 0 { sparse.trailing_zeros() } else { hits.trailing_zeros() };
             for x in &mut input { *x = (*x >> k) & 1; }
             return Ok(Some(input));
         }

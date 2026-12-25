@@ -63,6 +63,19 @@ def small(tmp):
     path.write_text("p cnf 0 1\n0\n")
     verify(RATTLE, path, invoke(RATTLE, "sat", path))
     invoke(RATTLE, "drup", path, b"0\n0\n", 2)
+    # The two polarities of variable 1 each imply the entire output bank.
+    # Exercise both sides of the fanout threshold and the long-clause path.
+    for width in (15, 16, 32):
+        outputs = range(2, width+2)
+        body = "".join(f"{sign} {x} 0\n" for x in outputs for sign in (1, -1))
+        path.write_text(f"p cnf {width+1} {width*2}\n" + body)
+        result = invoke(RATTLE, "sat", path)
+        model = list(map(int, result.splitlines()[1].split()[1:-1]))
+        if abs(model[0]) != 1 or model[1:] != list(outputs):
+            raise AssertionError(result)
+        block = " ".join(str(-x) for x in outputs)
+        path.write_text(f"p cnf {width+1} {width*2+1}\n" + body + block + " 0\n")
+        verify(RUST, path, invoke(RATTLE, "sat", path))
     print(f"> INFO: [exhaustive] UNSAT={counts[0]} SAT={counts[1]}")
 
 

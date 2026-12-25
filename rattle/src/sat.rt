@@ -1,7 +1,18 @@
 use std::fmt::Write;
 
 type Row = Vec<usize>;
-type Formula = Vec<Row>;
+// Offsets keep original clauses available after both watched databases
+// have reordered their own literals. Repeated offsets encode empty clauses.
+struct Formula {
+    offsets: Row,
+    literals: Row,
+}
+
+impl Formula {
+    fn rows(&self) -> impl Iterator<Item = &[usize]> {
+        self.offsets.windows(2).map(|p| &self.literals[p[0]..p[1]])
+    }
+}
 type Res<T> = Result<T, String>;
 const NONE: usize = usize::MAX;
 
@@ -9,8 +20,7 @@ const NONE: usize = usize::MAX;
 fn parse(text: &str) -> Res<(usize, Formula)> {
     let mut n = None;
     let mut count = 0;
-    let mut db = Vec::new();
-    let mut row = Vec::new();
+    let mut db = Formula { offsets: vec![0], literals: Vec::new() };
     for line in text.lines() {
         let mut t = line.split_ascii_whitespace();
         let first = match t.next() {
@@ -22,24 +32,30 @@ fn parse(text: &str) -> Res<(usize, Formula)> {
             let vars: usize = t.next().ok_or("missing size")?.parse().map_err(|_| "variable count")?;
             count = t.next().ok_or("missing count")?.parse::<usize>().map_err(|_| "clause count")?;
             if vars > 2000000 || count > 5000000 || t.next().is_some() { return Err("invalid size".into()); }
+            db.offsets.reserve(count.min(text.len()/2));
+            db.literals.reserve(text.len()/3);
             n = Some(vars);
             continue;
         }
-        for token in line.split_ascii_whitespace() {
+        for token in std::iter::once(first).chain(t) {
             let lit = token.parse::<i32>().map_err(|_| "bad literal")?;
             let v = lit.unsigned_abs() as usize;
             if v > n.unwrap() { return Err("literal outside domain".into()); }
             if v == 0 {
-                db.push(std::mem::take(&mut row));
-            } else { row.push(v * 2 + (lit < 0) as usize); }
+                if db.offsets.len() > count { return Err("extra clause".into()); }
+                db.offsets.push(db.literals.len());
+            } else { db.literals.push(v * 2 + (lit < 0) as usize); }
         }
     }
-    if !row.is_empty() || count != db.len() { return Err("incomplete formula".into()); }
+    if db.offsets.len() != count+1 || db.offsets[count] != db.literals.len() {
+        return Err("incomplete formula".into());
+    }
     Ok((n.ok_or("missing header")?, db))
 }
 
 struct Engine {
-    db: Formula,
+    db: Row,
+    scratch: Row,
     watch: Vec<Vec<(usize, usize)>>,
     binary: Vec<Vec<(usize, usize)>>,
     truth: Vec<i8>,
@@ -51,14 +67,16 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(n: usize) -> Self {
+    fn new(n: usize, db: &Formula) -> Self {
         Self {
-            db: Vec::new(), watch: vec![Vec::new(); 2*n+2], binary: vec![Vec::new(); 2*n+2],
+            db: Vec::with_capacity(db.literals.len()+db.offsets.len()), scratch: Vec::new(),
+            watch: vec![Vec::new(); 2*n+2], binary: vec![Vec::new(); 2*n+2],
             truth: vec![0; 2*n+2],
             trail: Vec::new(), next: 0, cuts: Vec::new(), reason: vec![NONE; n+1], level: vec![0; n+1],
         }
     }
 
+    #[inline(always)]
     fn force(&mut self, x: usize, reason: usize) -> bool {
         if self.truth[x] != 0 { return self.truth[x] > 0; }
         self.truth[x] = 1;
@@ -78,7 +96,8 @@ impl Engine {
         self.next = self.next.min(end);
     }
 
-    fn attach(&mut self, row: Row) -> usize {
+    // Reasons are stable offsets to length-prefixed clauses.
+    fn attach(&mut self, row: &[usize]) -> usize {
         let id = self.db.len();
         if row.len() == 2 {
             self.binary[row[0]].push((row[1], id));
@@ -87,24 +106,57 @@ impl Engine {
             self.watch[row[0]].push((id, row[1]));
             self.watch[row[1]].push((id, row[0]));
         }
-        self.db.push(row);
+        self.db.push(row.len());
+        self.db.extend_from_slice(row);
         id
     }
 
     fn permanent(&mut self, original: &[usize]) -> bool {
-        let mut row = Vec::with_capacity(original.len());
+        if original.len() <= 3 {
+            let mut small = [0usize; 3];
+            let mut n = 0;
+            for &x in original {
+                if self.truth[x] > 0 { return true; }
+                if self.truth[x] < 0 { continue; }
+                if n > 0 && x/2 == small[0]/2 {
+                    if x != small[0] { return true; }
+                    continue;
+                }
+                if n == 2 && x/2 == small[1]/2 {
+                    if x != small[1] { return true; }
+                    continue;
+                }
+                small[n] = x;
+                n += 1;
+            }
+            if n == 0 { return false; }
+            if n == 1 { return self.force(small[0], NONE); }
+            if small[0] > small[1] { small.swap(0, 1); }
+            if n == 3 && small[1] > small[2] {
+                small.swap(1, 2);
+                if small[0] > small[1] { small.swap(0, 1); }
+            }
+            self.attach(&small[..n]);
+            return true;
+        }
+        let mut row = std::mem::take(&mut self.scratch);
+        row.clear();
         for &x in original {
-            if self.truth[x] > 0 { return true; }
+            if self.truth[x] > 0 { self.scratch = row; return true; }
             if self.truth[x] == 0 { row.push(x); }
         }
         row.sort_unstable();
         row.dedup();
-        if row.windows(2).any(|p| p[0] == (p[1] ^ 1)) { return true; }
-        match row.len() {
+        let ok = match row.len() {
             0 => false,
             1 => self.force(row[0], NONE),
-            _ => { self.attach(row); true }
-        }
+            _ => {
+                if !row.windows(2).any(|p| p[0] == (p[1] ^ 1)) { self.attach(&row); }
+                true
+            }
+        };
+        self.scratch = row;
+        ok
     }
 
     fn propagate(&mut self) -> Option<usize> {
@@ -122,7 +174,8 @@ impl Engine {
                     i += 1;
                     continue;
                 }
-                let row = &mut self.db[id];
+                let end = id+1+self.db[id];
+                let row = &mut self.db[id+1..end];
                 if row[0] == dead { row.swap(0, 1); }
                 let other = row[0];
                 self.watch[dead][i].1 = other;
@@ -149,7 +202,7 @@ impl Engine {
         let mut open = 0;
         let mut i = self.trail.len();
         loop {
-            for &lit in &self.db[id] {
+            for &lit in &self.db[id+1..id+1+self.db[id]] {
                 let v = lit / 2;
                 if self.level[v] == 0 || marks[v] == epoch { continue; }
                 marks[v] = epoch;
@@ -170,7 +223,7 @@ impl Engine {
                 for j in 1..row.len() {
                     let lit = row[j];
                     let reason = self.reason[lit/2];
-                    if reason != NONE && self.db[reason].iter().all(|&x|
+                    if reason != NONE && self.db[reason+1..reason+1+self.db[reason]].iter().all(|&x|
                         self.level[x/2] == 0 || marks[x/2] == epoch) { continue; }
                     row[kept] = lit;
                     if self.level[lit/2] > back {
@@ -187,10 +240,10 @@ impl Engine {
     }
 }
 
-fn replay(n: usize, db: &[Row], proof: &[Row]) -> Res<()> {
+fn replay(n: usize, db: &Formula, proof: &[Row]) -> Res<()> {
     if proof.is_empty() || !proof.last().unwrap().is_empty() { return Err("missing final contradiction".into()); }
-    let mut check = Engine::new(n);
-    let mut failed = !db.iter().all(|r| check.permanent(r)) || check.propagate().is_some();
+    let mut check = Engine::new(n, db);
+    let mut failed = !db.rows().all(|r| check.permanent(r)) || check.propagate().is_some();
     for (i, row) in proof.iter().enumerate() {
         if row.is_empty() && i + 1 != proof.len() { return Err("trailing proof".into()); }
         if failed { continue; }
@@ -203,17 +256,29 @@ fn replay(n: usize, db: &[Row], proof: &[Row]) -> Res<()> {
     Ok(())
 }
 
-pub fn solve(n: usize, db: &[Row], limit: usize) -> Res<(Option<Vec<u64>>, Formula)> {
-    let mut e = Engine::new(n);
+fn solve(n: usize, db: &Formula, limit: usize) -> Res<(Option<Vec<u64>>, Vec<Row>)> {
+    let mut e = Engine::new(n, db);
     let mut marks = vec![0; n+1];
     let mut activity = vec![0; n+1];
     let mut phase = vec![1; n+1];
     let mut proof = Vec::new();
-    let ready = db.iter().all(|r| e.permanent(r));
-    for row in &e.db {
-        for &x in row { activity[x/2] += 1; }
+    let ready = db.rows().all(|r| e.permanent(r));
+    let mut pos = 0;
+    while pos < e.db.len() {
+        let end = pos + 1 + e.db[pos];
+        for &x in &e.db[pos+1..end] { activity[x/2] += 1; }
+        pos = end;
     }
     let mut order: Row = (1..=n).filter(|&v| activity[v] > 0).collect();
+    // Prefer variables with implications on both branches when choosing
+    // the first decisions in a circuit with many binary edges.
+    let dense = order.iter().any(|&v| e.binary[2*v].len().min(e.binary[2*v+1].len()) >= 16);
+    if dense {
+        for &v in &order {
+            let k = e.binary[2*v].len().min(e.binary[2*v+1].len());
+            activity[v] += k * 4;
+        }
+    }
     let mut cursor = 0;
     let mut reorder = true;
     while ready {
@@ -221,11 +286,13 @@ pub fn solve(n: usize, db: &[Row], limit: usize) -> Res<(Option<Vec<u64>>, Formu
             if e.cuts.is_empty() { break; }
             if proof.len() >= limit { return Err("SAT conflict limit".into()); }
             let (row, back) = e.learn(id, &mut marks, proof.len()+1, &mut activity);
-            for &x in &e.trail[e.cuts[back]..] { phase[x/2] = x & 1; }
+            if !dense {
+                for &x in &e.trail[e.cuts[back]..] { phase[x/2] = x & 1; }
+            }
             e.rewind(e.cuts[back]);
             e.cuts.truncate(back);
             let implied = row[0];
-            let reason = e.attach(row.clone());
+            let reason = e.attach(&row);
             if !e.force(implied, reason) { return Err("invalid backjump".into()); }
             proof.push(row);
             cursor = 0;
@@ -235,13 +302,17 @@ pub fn solve(n: usize, db: &[Row], limit: usize) -> Res<(Option<Vec<u64>>, Formu
             }
         } else {
             if reorder {
-                order.sort_unstable_by_key(|&v| usize::MAX - activity[v]);
+                if dense {
+                    order.sort_unstable_by_key(|&v| (usize::MAX - activity[v], v));
+                } else {
+                    order.sort_unstable_by_key(|&v| usize::MAX - activity[v]);
+                }
                 reorder = false;
             }
             while cursor < order.len() && e.truth[2*order[cursor]] != 0 { cursor += 1; }
             if cursor == order.len() {
                 let model: Vec<u64> = (0..=n).map(|i| (e.truth[2*i] > 0) as u64).collect();
-                for row in db {
+                for row in db.rows() {
                     if !row.iter().any(|&x| model[x/2] != (x & 1) as u64) { return Err("bad SAT model".into()); }
                 }
                 return Ok((Some(model), Vec::new()));

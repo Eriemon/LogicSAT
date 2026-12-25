@@ -11,13 +11,13 @@ use std::{env, fs, process};
 type Res<T> = Result<T, String>;
 
 fn inputs(g: &mut Graph, d: &Design, reset: &str, active: bool) -> Vec<Word> {
-    let mut x = Vec::new();
+    let mut x = Vec::with_capacity(d.ports.len());
     for &(name, n) in &d.ports {
-        x.push(number((name == reset && active) as u64, n));
+        x.push(vec![(name == reset && active) as u32; n]);
     }
     // Place narrow selectors above data. Interleave equal-weight operand bits.
     for group in [true, false] {
-        let max = d.ports.iter().map(|p| p.1).max().unwrap_or(0);
+        let max = d.ports.iter().filter(|p| (p.1 <= 5) == group).map(|p| p.1).max().unwrap_or(0);
         for i in 0..max {
             for (k, &(name, n)) in d.ports.iter().enumerate() {
                 if name != reset && name != d.clock && (n <= 5) == group && i < n {
@@ -40,10 +40,14 @@ fn reorder(from: &[(&str, usize)], to: &[(&str, usize)], words: &[Word]) -> Res<
 }
 
 fn pair(g: &mut Graph, a: &Design, b: &Design, x: &[Word], qa: &[Word], qb: &[Word]) -> Res<(Frame, Frame)> {
-    let y = reorder(&a.ports, &b.ports, x)?;
+    let ordered;
+    let y = if a.ports == b.ports { x } else {
+        ordered = reorder(&a.ports, &b.ports, x)?;
+        ordered.as_slice()
+    };
     let l = a.frame(g, x, qa)?;
-    let mut r = b.frame(g, &y, qb)?;
-    r.out = reorder(&b.outputs, &a.outputs, &r.out)?;
+    let mut r = b.frame(g, y, qb)?;
+    if a.outputs != b.outputs { r.out = reorder(&b.outputs, &a.outputs, &r.out)?; }
     Ok((l, r))
 }
 
@@ -126,6 +130,19 @@ fn run(args: &[String]) -> Res<i32> {
         return Err("expected matching clock and explicit active-high reset for sequential checks".into());
     }
     let mut g = Graph::new();
+    // For generated reduction networks a modular identity may discharge
+    // every output before any carry chain is needed. This is proof-only.
+    if !seq && a.generated() && b.generated() {
+        let mut abstract_graph = Graph::new();
+        abstract_graph.defer_sums = true;
+        let pins = inputs(&mut abstract_graph, &a, reset, false);
+        if let Ok((l,r)) = pair(&mut abstract_graph, &a, &b, &pins, &[], &[]) {
+            if mismatch(&mut abstract_graph, &l.out, &r.out) == 0 {
+                println!("s EQUIVALENT");
+                return Ok(0);
+            }
+        }
+    }
     let mut qa = if seq { reset_state(&a, reset)? } else { Vec::new() };
     let mut qb = if seq { reset_state(&b, reset)? } else { Vec::new() };
     if induct {

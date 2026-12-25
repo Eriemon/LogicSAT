@@ -161,6 +161,28 @@ def adversarial(tmp):
         _, lines = execute(exe, ["induct", *args[1:], "-reset", "rst", "1"], [], 1)
         require(any(line.startswith("UNKNOWN") for line in lines), lines)
 
+    # Reassociation is valid modulo the result width. Duplicated terms,
+    # dropped carries and a difference on a second port must survive.
+    network = (
+        "module m(input [7:0] a,b,c,output [8:0] y,output flag); "
+        "wire [7:0] part [0:2]; genvar j; "
+        "generate for(j=0;j<3;j=j+1) begin : copy "
+        "assign part[j]=(j==0)?a:((j==1)?b:c); end endgenerate "
+        "wire [7:0] low=part[0]+part[1]; "
+        "assign y=part[0]+part[1]+part[2]; assign flag=a[0]; endmodule"
+    )
+    a.write_text(network)
+    for expr, fault, equivalent in [
+        ("part[2]+(part[1]+part[0])", False, True),
+        ("part[2]+(part[1]+part[1])", False, False),
+        ("part[2]+low", False, False),
+        ("part[2]+(part[1]+part[0])", True, False),
+    ]:
+        other = network.replace("part[0]+part[1]+part[2]", expr)
+        b.write_text(other.replace("flag=a[0]", "flag=a[1]") if fault else other)
+        for exe in (RUST, RATTLE):
+            execute(exe, args, ["EQUIVALENT" if equivalent else "COUNTEREXAMPLE"], int(not equivalent))
+
 
 def interchange(tmp):
     """Require both directions of FST interchange and captured EQY pin names."""
