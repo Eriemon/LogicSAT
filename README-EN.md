@@ -17,10 +17,10 @@
 - **Run one executable.** The Linux musl build is 6.63 MB. The Rust frontend, SAT solver and proof checker handle supported Yosys SAT scripts and EQY jobs without either external tool installed.
 
 <p align="center">
-  <img src="assets/readme/fifo-benchmark.png" width="100%" alt="FIFO4 first mismatch at frame 6. Median time for a ten-frame check in milliseconds: Linux musl 53.10, Linux glibc 51.49, Windows under Wine 76.11.">
+  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
 </p>
 
-The graph uses the faulty `fifo4` example below with a ten-frame bound. Times include startup and show the median of seven processes on one CPU after one warm-up. Windows runs under Wine. [Method and limits](docs/release/validation.md)
+Each of the four small combinational designs was checked twice, once as written and once with an injected fault. All three tools agreed on all eight outcomes. Speedups are geometric means of per-check median time ratios, including startup and RTL parsing. [Measurements, commands and scope](docs/release/validation.md)
 
 ## History
 

@@ -17,10 +17,10 @@
 - **单文件运行。** Linux musl 版为 6.63 MB。RTL 前端、SAT 求解和证明复核集成在程序中，可运行受支持的 Yosys SAT 脚本和 EQY 配置，无需另装这两种工具。
 
 <p align="center">
-  <img src="assets/readme/fifo-benchmark.png" width="100%" alt="FIFO4 first mismatch at frame 6. Median time for a ten-frame check in milliseconds: Linux musl 53.10, Linux glibc 51.49, Windows under Wine 76.11.">
+  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
 </p>
 
-图中使用下方的 `fifo4` 故障样例，检查上限为 10 帧。单核，预热一次后取 7 次独立进程的中位数，包含启动时间。Windows 在 Wine 下测量。[测量条件与验证范围](docs/release/validation.md)
+选取仓库中的 4 组小型组合电路，每组先证明等价，再注入一处故障。三款工具的 8 项判定一致。图中加速比按各项耗时中位数的比值取几何平均，包含进程启动和 RTL 解析，仅适用于这组用例。[逐项数据与复现方法](docs/release/validation.md)
 
 ## 版本历史
 
