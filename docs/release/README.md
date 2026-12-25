@@ -6,6 +6,10 @@ Each stable release binds one version, one reviewed commit and one set of verifi
 
 每一版固定一个版本号、一个审核过的提交和一组验收文件。发布时 `main`、`release/vX.Y.Z` 和 `vX.Y.Z` 指向同一提交。之后 `main` 可以继续开发，版本标签保持不变。最新版本由 GitHub 的 **Latest** 标记管理，不维护浮动 `latest` 标签。
 
+Use the bare version number as the GitHub Release title, for example `1.0.0`. Keep the `v` prefix on the Git tag (`v1.0.0`). Put both languages in the body.
+
+GitHub Release 标题统一使用纯版本号，例如 `1.0.0`。Git 标签保留前缀，例如 `v1.0.0`。产品介绍和中英文说明写在正文中。
+
 ## 1. Prepare / 确定版本与范围
 
 - Update the two Cargo packages and their lockfiles. Keep unrelated dependency upgrades separate. Copy [template.md](template.md) to `docs/release/vX.Y.Z.md`. Set `{{VERSION}}` to the numeric version, `{{TAG}}` to the same version prefixed with `v`, and fill in the release-specific text. Remove every placeholder. Use the same supported targets, limits, tests and breaking changes in each language.
@@ -104,21 +108,20 @@ git ls-remote origin refs/heads/main "refs/heads/$branch" "refs/tags/$tag^{}"
 Create a draft with the bilingual notes. Attach only the three executables and the checksum file. Check the draft before making it public. / 先建草稿，使用仓库中的双语原文，核对标题、文件名、大小、摘要和目标提交。明确选择附件，不上传目录或压缩包。
 
 ```bash
-title="LogicSAT $tag · RTL 等价性验证 / RTL Equivalence Checking"
 gh release create "$tag" --repo "$repo" --verify-tag --target "$commit" \
-  --title "$title" --notes-file "$notes" --draft
+  --title "$version" --notes-file "$notes" --draft
 gh release upload "$tag" --repo "$repo" \
   "$assets_dir/${assets[0]}" "$assets_dir/${assets[1]}" \
   "$assets_dir/${assets[2]}" "$assets_dir/SHA256SUMS"
-gh release view "$tag" --repo "$repo" --json tagName,targetCommitish,isDraft,assets,body
+gh release view "$tag" --repo "$repo" --json name,tagName,targetCommitish,isDraft,assets,body
 ```
 
 Check the GitHub asset digests against the approved originals, including the checksum file. If digests are unavailable, download the draft assets into a fresh private directory and compare the files. / 摘要或文件不一致时保留草稿，暂停发布。检查通过后再将正式版本标为 Latest。
 
 ```bash
 gh release edit "$tag" --repo "$repo" --draft=false --latest
-gh release view "$tag" --repo "$repo" --json tagName,url,targetCommitish,isDraft,isPrerelease,assets
-gh api "repos/$repo/releases/latest" --jq .tag_name
+gh release view "$tag" --repo "$repo" --json name,tagName,url,targetCommitish,isDraft,isPrerelease,assets
+gh api "repos/$repo/releases/latest" --jq '{title: .name, tag: .tag_name}'
 git status --short --branch
 ```
 
