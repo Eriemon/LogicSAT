@@ -6,23 +6,21 @@
   <img src="assets/readme/overview.png" width="100%" alt="LogicSAT. RTL equivalence checking.">
 </p>
 
-**LogicSAT 是一款用 Rust 编写的 RTL 逻辑等价性验证工具。** 传入修改前后的两份设计，检查它们在相同输入下的输出是否一致。
-
-> 把 FIFO 的写使能简化成 `push & !full`，满时就不会再写入。但如果这一拍恰好也有人读呢？仓库里的例子只改了这一行。第六帧，原设计还有四项，改过的设计只剩三项。
-
-**[下载最新版本](https://github.com/Eriemon/LogicSAT/releases/latest)** · [运行 FIFO 示例](#演示) · [命令手册](rust/README.md) · [功能边界](docs/compatibility.md) · [引用](#作者与引用)
-
-- **最短反例。** 保留全部输入和时序约束，用增量 SAT 查找最早的可见差异，列出信号名和两侧的值。可导出 VCD 和 WaveJSON。
-- **等价性证明。** 用 `equiv` 比较组合逻辑或检查指定帧数，用 `induct` 从复位起点证明状态关系。也可直接核对 RTL 与独立网表。
-- **单文件运行。** Linux musl 版为 6.63 MB。RTL 前端、SAT 求解和证明复核集成在程序中，可运行受支持的 Yosys SAT 脚本和 EQY 配置，无需另装这两种工具。
-
 <p align="center">
-  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
+  <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ad4ee"></a>
+  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0"><img alt="LogicSAT v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-8ce85d"></a>
+  <img alt="Written in Rust" src="https://img.shields.io/badge/language-Rust-ffb85c">
+  <img alt="RTL equivalence checking" src="https://img.shields.io/badge/target-RTL%20equivalence-8ce85d">
 </p>
 
-选取仓库中的 4 组小型组合电路，每组先证明等价，再注入一处故障。三款工具的 8 项判定一致。图中加速比按各项耗时中位数的比值取几何平均，包含进程启动和 RTL 解析，仅适用于这组用例。[逐项数据与复现方法](docs/release/validation.md)
+<p align="center">
+  <strong>比较两份 RTL → 定位首次差异 → 验证修复</strong><br>
+  输入相同，两份设计的输出会从哪一拍开始不同？
+</p>
 
-## 版本历史
+LogicSAT 是一款用 Rust 编写的开源 RTL 等价性验证工具。它可以证明两份设计在给定条件下等价，也可以找出让输出不同的输入序列，标出首次出现差异的信号，并导出波形供你逐拍查看。
+
+## History
 
 | 版本 | 主要变化 |
 | --- | --- |
@@ -30,7 +28,7 @@
 
 ## 演示
 
-<!-- Video link reserved for the approved public location. Keep the binary out of Git and GitHub Releases. -->
+深度为 4 的 FIFO 已经写满。此时读写请求同时到达，读操作刚好腾出一个位置。把写使能从 `push & (take | !full)` 改成 `push & !full`，这一拍的写入就会被丢弃。
 
 用[参考 RTL](tests/complex_rtl/test_gold.sv)和[候选 RTL](tests/complex_rtl/test_gate.sv)做两次检查。两个文件各有八个顶层，这里选 `fifo4`。下载程序后在仓库根目录打开 PowerShell。
 
@@ -55,6 +53,12 @@ v 6 level gold=100 gate=011
 
 `-seq 5` 只会得到 `BOUNDED 5`。换成 10、20 或 32 帧，最短反例都停在第六帧。[查看其余七个例子](docs/tests/complex_rtl/README.md)
 
+### 视频演示
+
+**LogicSAT · Logic Lab** · 2 分 48 秒 · 英语旁白 · 中英双语字幕
+
+https://github.com/user-attachments/assets/3365f84a-5225-40d4-a42b-9d7651b8507b
+
 ## 下载
 
 从[最新稳定版](https://github.com/Eriemon/LogicSAT/releases/latest)选择一个文件，使用同一版本的 [SHA256SUMS](https://github.com/Eriemon/LogicSAT/releases/latest/download/SHA256SUMS) 核对下载内容。
@@ -76,7 +80,21 @@ cargo build --release --locked --manifest-path rust/Cargo.toml
 cargo test --release --locked --manifest-path rust/Cargo.toml
 ```
 
+## 性能对比
+
+<p align="center">
+  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
+</p>
+
+选取仓库中的 4 组小型组合电路，每组先证明等价，再注入一处故障。三款工具的 8 项判定一致。图中加速比按各项耗时中位数的比值取几何平均，包含进程启动和 RTL 解析，仅适用于这组用例。[逐项数据与复现方法](docs/release/validation.md)
+
 ## 功能入口
+
+- **最短反例。** 保留全部输入和时序约束，用增量 SAT 查找最早的可见差异，列出信号名和两侧的值。可导出 VCD 和 WaveJSON。
+- **等价性证明。** 用 `equiv` 比较组合逻辑或检查指定帧数，用 `induct` 从复位起点证明状态关系。也可直接核对 RTL 与独立网表。
+- **单文件运行。** Linux musl 版为 6.63 MB。RTL 前端、SAT 求解和证明复核集成在程序中，可运行受支持的 Yosys SAT 脚本和 EQY 配置，无需另装这两种工具。
+
+[命令行手册](rust/README.md)
 
 | 命令 | 用途 |
 | --- | --- |
@@ -90,7 +108,7 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 
 ## 目录与许可
 
-- [Rust](rust/) 是当前产品。[Rattle](rattle/) 预留给将来的独立实现。
+- [Rust](rust/) 是当前产品。[Rattle](rattle/) 预留给将来的独立实现。详见[路线图](docs/roadmap.md)。
 - [测试目录](tests/) 提供公开回归、RTL 样例和独立基准驱动。[数据格式](dataset/README.md)公开，私有样本、参考设计和运行日志单独保存。
 - [文档索引](docs/README.md)包含技术说明、适用范围与[发布流程](docs/release/README.md)。
 
@@ -106,27 +124,6 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 ## 作者与引用
 
 Jiyuan Liu、He Li · Southeast University（东南大学）· HIQC（Heterogeneous Intelligence and Quantum Computing Laboratory）
-
-### 相关论文与后续工作
-
-[Fibo](https://eriemon.github.io/fibo-fpt2026.html) 研究如何协调多个智能体生成和修订 FPGA RTL。修订之后，工程师还需要判断哪些改动保留了原设计的行为。LogicSAT 可以用参考设计和修订后的 RTL 检查这一点，并在发现差异时给出可重放的输入序列。
-
-后续工作包括扩展时钟与存储器语义，以及开发独立的 Rattle 实现。详见[路线图](docs/roadmap.md)。
-
-### FPT 2026 论文引用
-
-引用 Fibo 的研究方法时，请使用以下论文条目。
-
-```bibtex
-@inproceedings{liu2026fibo,
-  author    = {Liu, Jiyuan and Gu, Fangtian and Tang, Yongming and Li, He},
-  title     = {{Fibo}: A Role-Orchestrated Agentic Reasoning Framework for Autonomous {FPGA} {RTL} Design},
-  booktitle = {2026 International Conference on Field Programmable Technology (FPT)},
-  year      = {2026},
-  month     = dec,
-  address   = {Honolulu, Hawaii, USA}
-}
-```
 
 ### 软件引用
 

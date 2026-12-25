@@ -6,21 +6,19 @@
   <img src="assets/readme/overview.png" width="100%" alt="LogicSAT. RTL equivalence checking.">
 </p>
 
-**LogicSAT checks whether two RTL designs behave the same.** Run a single Rust executable on Linux or Windows with a reference design, a candidate and the reset conditions.
-
-> A one-line change to a FIFO makes the write enable read `push & !full`. What happens if a read frees a slot on that very edge? In the included example, both designs agree for five frames. On frame six, the original holds four words and the edited version holds three.
-
-**[Download the latest release](https://github.com/Eriemon/LogicSAT/releases/latest)** · [Try the FIFO](#demo) · [CLI guide](rust/README.md) · [Supported features](docs/compatibility.md) · [Cite](#authors-and-citation)
-
-- **Find the first mismatch.** Incremental SAT searches for the shortest failing prefix under the full set of constraints. See the signal names and both values, or export VCD and WaveJSON.
-- **Choose the proof.** Use `equiv` for a combinational comparison or a bounded trace. Use `induct` to prove a state relation after reset. You can also check RTL against an independent netlist.
-- **Run one executable.** The Linux musl build is 6.63 MB. The Rust frontend, SAT solver and proof checker handle supported Yosys SAT scripts and EQY jobs without either external tool installed.
-
 <p align="center">
-  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
+  <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ad4ee"></a>
+  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0"><img alt="LogicSAT v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-8ce85d"></a>
+  <img alt="Written in Rust" src="https://img.shields.io/badge/language-Rust-ffb85c">
+  <img alt="RTL equivalence checking" src="https://img.shields.io/badge/target-RTL%20equivalence-8ce85d">
 </p>
 
-Each of the four small combinational designs was checked twice, once as written and once with an injected fault. All three tools agreed on all eight outcomes. Speedups are geometric means of per-check median time ratios, including startup and RTL parsing. [Measurements, commands and scope](docs/release/validation.md)
+<p align="center">
+  <strong>Compare RTL → Find the first mismatch → Verify the fix</strong><br>
+  With the same inputs, when do the two designs first produce different outputs?
+</p>
+
+LogicSAT is an open-source RTL equivalence checker written in Rust. It can prove that two designs agree under the conditions you specify. If it finds a counterexample, it shows which outputs differ first. You can export the trace as a waveform and inspect it cycle by cycle.
 
 ## History
 
@@ -30,7 +28,7 @@ Each of the four small combinational designs was checked twice, once as written 
 
 ## Demo
 
-<!-- Video link reserved for the approved public location. Keep the binary out of Git and GitHub Releases. -->
+A four-entry FIFO is full when a read and a write arrive on the same clock edge. The read frees a slot for the new word. Changing `push & (take | !full)` to `push & !full` blocks that write.
 
 The [reference](tests/complex_rtl/test_gold.sv) and [candidate](tests/complex_rtl/test_gate.sv) each contain eight modules. From the repository root, run the Linux executable on the `fifo4` pair. The second invocation enables a fault in the candidate.
 
@@ -55,6 +53,12 @@ v 6 level gold=100 gate=011
 
 A five-frame check only reports `BOUNDED 5`. With a bound of 10, 20 or 32, the shortest trace still ends on frame six. [Try the other seven examples](docs/tests/complex_rtl/README.md)
 
+### Video walkthrough
+
+**LogicSAT · Logic Lab** · 2:48 · English narration · Chinese and English subtitles
+
+https://github.com/user-attachments/assets/3365f84a-5225-40d4-a42b-9d7651b8507b
+
 ## Download
 
 Choose one executable from the [latest stable release](https://github.com/Eriemon/LogicSAT/releases/latest). Download [SHA256SUMS](https://github.com/Eriemon/LogicSAT/releases/latest/download/SHA256SUMS) from the same release to verify it.
@@ -77,7 +81,21 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 ./rust/target/release/logicsat --version
 ```
 
+## Benchmarks
+
+<p align="center">
+  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
+</p>
+
+Each of the four small combinational designs was checked twice, once as written and once with an injected fault. All three tools agreed on all eight outcomes. Speedups are geometric means of per-check median time ratios, including startup and RTL parsing. [Measurements, commands and scope](docs/release/validation.md)
+
 ## Commands and results
+
+- **Find the first mismatch.** Incremental SAT searches for the shortest failing prefix under the full set of constraints. See the signal names and both values, or export VCD and WaveJSON.
+- **Choose the proof.** Use `equiv` for a combinational comparison or a bounded trace. Use `induct` to prove a state relation after reset. You can also check RTL against an independent netlist.
+- **Run one executable.** The Linux musl build is 6.63 MB. The Rust frontend, SAT solver and proof checker handle supported Yosys SAT scripts and EQY jobs without either external tool installed.
+
+[Command-line guide](rust/README.md)
 
 | Command | Purpose |
 | --- | --- |
@@ -91,7 +109,7 @@ Read the status line in addition to the exit code. `BOUNDED N` covers N samples 
 
 ## Repository
 
-- [Rust](rust/) contains the production implementation. [Rattle](rattle/) is reserved for a future independent implementation.
+- [Rust](rust/) contains the production implementation. [Rattle](rattle/) is reserved for a future independent implementation. See the [roadmap](docs/roadmap.md).
 - [Tests](tests/) contains the public regression suite, RTL fixtures and optional benchmark drivers. The [benchmark format](dataset/README.md) is public. Private inputs, external reference designs and raw run logs are excluded.
 - [Documentation](docs/README.md) covers the implementation, limitations and [release procedure](docs/release/README.md).
 
@@ -107,27 +125,6 @@ Read the status line in addition to the exit code. `BOUNDED N` covers N samples 
 ## Authors and citation
 
 Jiyuan Liu and He Li · Southeast University · HIQC (Heterogeneous Intelligence and Quantum Computing Laboratory)
-
-### Related research and future work
-
-[Fibo](https://eriemon.github.io/fibo-fpt2026.html) studies how multiple agents can coordinate the generation and refinement of FPGA RTL. After a revision, engineers often need to check whether the new implementation preserves the original behavior. LogicSAT can compare the two designs and return a replayable input sequence when their outputs diverge.
-
-Planned work includes broader clock and memory support and an independent Rattle implementation. See the [roadmap](docs/roadmap.md).
-
-### FPT 2026 paper citation
-
-Use this entry when citing the Fibo research.
-
-```bibtex
-@inproceedings{liu2026fibo,
-  author    = {Liu, Jiyuan and Gu, Fangtian and Tang, Yongming and Li, He},
-  title     = {{Fibo}: A Role-Orchestrated Agentic Reasoning Framework for Autonomous {FPGA} {RTL} Design},
-  booktitle = {2026 International Conference on Field Programmable Technology (FPT)},
-  year      = {2026},
-  month     = dec,
-  address   = {Honolulu, Hawaii, USA}
-}
-```
 
 ### Software citation
 

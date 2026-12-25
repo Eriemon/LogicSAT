@@ -24,25 +24,3 @@ url: "https://github.com/Eriemon/LogicSAT"
 version: "1.0.0"
 date-released: 2026-12-25
 license: "Apache-2.0"
-references:
-  - type: conference-paper
-    title: "Fibo: A Role-Orchestrated Agentic Reasoning Framework for Autonomous FPGA RTL Design"
-    authors:
-      - family-names: "Liu"
-        given-names: "Jiyuan"
-      - family-names: "Gu"
-        given-names: "Fangtian"
-      - family-names: "Tang"
-        given-names: "Yongming"
-      - family-names: "Li"
-        given-names: "He"
-    conference:
-      name: "International Conference on Field Programmable Technology (FPT 2026)"
-      city: "Honolulu"
-      region: "Hawaii"
-      country: "US"
-      date-start: "2026-12-07"
-      date-end: "2026-12-10"
-      website: "https://fpt2026.uark.edu/"
-    year: 2026
-    url: "https://eriemon.github.io/fibo-fpt2026.html"
