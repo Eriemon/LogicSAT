@@ -277,7 +277,10 @@ fn run() -> Result<bool> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
-    let exe = root.join("rust/target/release/logicsat").canonicalize()?;
+    let exe = std::env::var_os("LOGICSAT_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("rust/target/release/logicsat"))
+        .canonicalize()?;
     std::env::set_current_dir(root.join("dataset"))?;
     let mut args = std::env::args().skip(1);
     let mut jobs = 1usize;

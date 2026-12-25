@@ -1,0 +1,163 @@
+//! JSON reader for flattened netlists.
+use std::collections::BTreeMap;
+use std::ops::Index;
+use super::rtl::Res;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(String),
+    Text(String),
+    Array(Vec<Value>),
+    Object(BTreeMap<String, Value>),
+}
+
+impl Value {
+    pub fn as_object(&self) -> Option<&BTreeMap<String, Value>> {
+        if let Self::Object(m) = self { Some(m) } else { None }
+    }
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        if let Self::Array(v) = self { Some(v) } else { None }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        if let Self::Text(s) = self { Some(s) } else { None }
+    }
+    pub fn is_string(&self) -> bool { self.as_str().is_some() }
+    pub fn as_u64(&self) -> Option<u64> {
+        if let Self::Number(s) = self { s.parse().ok() } else { None }
+    }
+    pub fn get(&self, k: &str) -> Option<&Value> { self.as_object()?.get(k) }
+}
+
+impl Index<&str> for Value {
+    type Output = Value;
+    fn index(&self, k: &str) -> &Value { self.get(k).unwrap_or(&Value::Null) }
+}
+
+impl Index<usize> for Value {
+    type Output = Value;
+    fn index(&self, k: usize) -> &Value {
+        self.as_array().and_then(|v| v.get(k)).unwrap_or(&Value::Null)
+    }
+}
+
+impl PartialEq<&str> for Value {
+    fn eq(&self, s: &&str) -> bool { self.as_str() == Some(*s) }
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    i: usize,
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> u8 { self.data.get(self.i).copied().unwrap_or(0) }
+    fn take(&mut self, ch: u8) -> bool {
+        if self.peek() != ch { return false; }
+        self.i += 1;
+        true
+    }
+    fn space(&mut self) {
+        while matches!(self.peek(), 9|10|13|32) { self.i += 1; }
+    }
+    fn hex(&mut self) -> Res<u32> {
+        let mut cp = 0;
+        for _ in 0..4 {
+            cp = cp * 16 + (self.peek() as char).to_digit(16).ok_or("bad unicode escape")?;
+            self.i += 1;
+        }
+        Ok(cp)
+    }
+    fn string(&mut self) -> Res<String> {
+        if !self.take(b'"') { return Err("expected string".into()); }
+        let mut out = String::new();
+        loop {
+            let start = self.i;
+            while self.peek() >= 32 && !matches!(self.peek(), b'"'|b'\\') { self.i += 1; }
+            out.push_str(std::str::from_utf8(&self.data[start..self.i]).map_err(|_| "invalid utf8")?);
+            if self.take(b'"') { return Ok(out); }
+            if !self.take(b'\\') { return Err("invalid JSON string".into()); }
+            let c = self.peek();
+            self.i += 1;
+            out.push(match c {
+                b'"'|b'/'|b'\\' => c as char,
+                b'b' => '\x08', b'f' => '\x0c', b'n' => '\n', b'r' => '\r', b't' => '\t',
+                b'u' => {
+                    let mut cp = self.hex()?;
+                    if (0xd800..=0xdbff).contains(&cp) {
+                        if !self.take(b'\\') || !self.take(b'u') { return Err("missing surrogate".into()); }
+                        let lo = self.hex()?;
+                        if !(0xdc00..=0xdfff).contains(&lo) { return Err("bad surrogate".into()); }
+                        cp = 0x10000 + (cp-0xd800)*1024 + lo-0xdc00;
+                    }
+                    char::from_u32(cp).ok_or("bad codepoint")?
+                }
+                _ => return Err("bad JSON escape".into()),
+            });
+        }
+    }
+    fn digits(&mut self) -> Res<()> {
+        if !self.peek().is_ascii_digit() { return Err("missing digits".into()); }
+        while self.peek().is_ascii_digit() { self.i += 1; }
+        Ok(())
+    }
+    fn value(&mut self, depth: usize) -> Res<Value> {
+        if depth > 128 { return Err("JSON nesting limit".into()); }
+        self.space();
+        if self.take(b'{') {
+            let mut m = BTreeMap::new();
+            self.space();
+            if !self.take(b'}') {
+                loop {
+                    self.space();
+                    let k = self.string()?;
+                    self.space();
+                    if !self.take(b':') { return Err("missing colon".into()); }
+                    if m.insert(k, self.value(depth+1)?).is_some() { return Err("duplicate JSON key".into()); }
+                    self.space();
+                    if self.take(b'}') { break; }
+                    if !self.take(b',') { return Err("missing object separator".into()); }
+                }
+            }
+            return Ok(Value::Object(m));
+        }
+        if self.take(b'[') {
+            let mut v = Vec::new();
+            self.space();
+            if !self.take(b']') {
+                loop {
+                    v.push(self.value(depth+1)?);
+                    self.space();
+                    if self.take(b']') { break; }
+                    if !self.take(b',') { return Err("missing array separator".into()); }
+                }
+            }
+            return Ok(Value::Array(v));
+        }
+        if self.peek() == b'"' { return Ok(Value::Text(self.string()?)); }
+        for (word, v) in [("null", Value::Null), ("true", Value::Bool(true)), ("false", Value::Bool(false))] {
+            if self.data[self.i..].starts_with(word.as_bytes()) {
+                self.i += word.len();
+                return Ok(v);
+            }
+        }
+        let start = self.i;
+        self.take(b'-');
+        if !self.take(b'0') { self.digits()?; }
+        if self.take(b'.') { self.digits()?; }
+        if self.take(b'e') || self.take(b'E') {
+            if !self.take(b'-') { self.take(b'+'); }
+            self.digits()?;
+        }
+        Ok(Value::Number(std::str::from_utf8(&self.data[start..self.i]).unwrap().to_owned()))
+    }
+}
+
+pub fn from_slice(data: &[u8]) -> Res<Value> {
+    let mut r = Reader { data, i: 0 };
+    let v = r.value(0)?;
+    r.space();
+    if r.i != data.len() { return Err("trailing JSON".into()); }
+    Ok(v)
+}

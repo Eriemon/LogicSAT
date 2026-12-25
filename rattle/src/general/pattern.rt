@@ -1,0 +1,272 @@
+//! Whole-name regular expressions for EQY and RTLIL selections.
+use super::rtl::Res;
+use std::collections::{HashMap, HashSet};
+
+pub fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if "\\.*+?[](){}|^$".contains(c) { out.push('\\'); }
+        out.push(c);
+    }
+    out
+}
+
+#[derive(Clone)]
+enum Inst {
+    Char(Vec<(char,char)>, bool, bool),
+    Split(usize, usize),
+    Jump(usize),
+    Mark(usize),
+    Start,
+    End,
+}
+
+pub struct Regex {
+    code: Vec<Inst>,
+    names: HashMap<String, usize>,
+    count: usize,
+}
+
+pub struct Captures<'a> {
+    text: &'a str,
+    marks: Vec<usize>,
+    names: &'a HashMap<String, usize>,
+}
+pub struct Match<'a>(&'a str);
+impl<'a> Match<'a> {
+    pub fn as_str(&self) -> &'a str { self.0 }
+}
+impl<'a> Captures<'a> {
+    pub fn get(&self, n: usize) -> Option<Match<'a>> {
+        if n >= self.marks.len()/2 { return None; }
+        let (a,b) = (self.marks[2*n], self.marks[2*n+1]);
+        self.text.get(a..b).map(Match)
+    }
+    pub fn name(&self, key: &str) -> Option<Match<'a>> { self.get(*self.names.get(key)?) }
+}
+
+struct Parser {
+    s: Vec<char>,
+    pos: usize,
+    regex: Regex,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<char> { self.s.get(self.pos).copied() }
+    fn take(&mut self, c: char) -> bool {
+        if self.peek() != Some(c) { return false; }
+        self.pos += 1;
+        true
+    }
+    fn next(&mut self) -> Res<char> {
+        let c = self.peek().ok_or("unexpected end of pattern")?;
+        self.pos += 1;
+        Ok(c)
+    }
+    fn escaped(&mut self) -> Res<char> {
+        let c = self.next()?;
+        Ok(match c {
+            'n' => '\n', 't' => '\t', 'r' => '\r',
+            _ if c.is_ascii_alphanumeric() => return Err("unsupported escape".into()),
+            _ => c,
+        })
+    }
+    fn class_char(&mut self) -> Res<char> {
+        if self.take('\\') { self.escaped() } else { self.next() }
+    }
+    fn atom(&mut self, insensitive: bool, depth: usize) -> Res<()> {
+        let mut fold = insensitive;
+        let op = match self.next()? {
+            '(' => {
+                let mut capture = true;
+                let mut name = String::new();
+                if self.take('?') {
+                    if self.take('i') { fold = true; }
+                    if self.take(':') { capture = false; }
+                    else {
+                        self.take('P');
+                        if !self.take('<') { return Err("invalid capture".into()); }
+                        while !self.take('>') { name.push(self.next()?); }
+                        if name.is_empty() || self.regex.names.contains_key(&name) { return Err("bad capture name".into()); }
+                    }
+                }
+                let n = self.regex.count;
+                if capture {
+                    self.regex.count += 1;
+                    self.regex.code.push(Inst::Mark(2*n));
+                    if !name.is_empty() { self.regex.names.insert(name, n); }
+                }
+                self.expr(fold, depth+1)?;
+                if !self.take(')') { return Err("unclosed group".into()); }
+                if capture { self.regex.code.push(Inst::Mark(2*n+1)); }
+                return Ok(());
+            }
+            '[' => {
+                let negate = self.take('^');
+                let mut ranges = Vec::new();
+                while !self.take(']') {
+                    let a = self.class_char()?;
+                    let b = if self.peek() == Some('-') && self.s.get(self.pos+1) != Some(&']') {
+                        self.pos += 1;
+                        self.class_char()?
+                    } else { a };
+                    if b < a { return Err("reversed range".into()); }
+                    ranges.push((a,b));
+                }
+                if ranges.is_empty() { return Err("empty class".into()); }
+                Inst::Char(ranges, negate, fold)
+            }
+            '\\' => {
+                if self.take('A') { Inst::Start }
+                else if self.take('z') { Inst::End }
+                else if matches!(self.peek(),Some('w'|'W'|'d'|'D'|'s'|'S')) {
+                    let c = self.next()?;
+                    let ranges = match c.to_ascii_lowercase() {
+                        'w' => vec![('a','z'),('A','Z'),('0','9'),('_','_')],
+                        'd' => vec![('0','9')],
+                        _ => vec![('\t','\r'),(' ',' ')],
+                    };
+                    Inst::Char(ranges, c.is_ascii_uppercase(), fold)
+                } else {
+                    let c = self.escaped()?;
+                    Inst::Char(vec![(c,c)], false, fold)
+                }
+            }
+            '^' => Inst::Start,
+            '$' => Inst::End,
+            '.' => Inst::Char(vec![('\n','\n')], true, false),
+            '*'|'+'|'?'|'{'|'}' => return Err("invalid quantifier".into()),
+            c => Inst::Char(vec![(c,c)], false, fold),
+        };
+        self.regex.code.push(op);
+        Ok(())
+    }
+
+    fn bound(&mut self) -> Res<usize> {
+        let mut n = 0;
+        let start = self.pos;
+        while let Some(c) = self.peek().and_then(|x| x.to_digit(10)) {
+            self.pos += 1;
+            n = n*10 + c as usize;
+            if n > 10000 { return Err("pattern repetition limit".into()); }
+        }
+        if self.pos == start { return Err("missing repetition count".into()); }
+        Ok(n)
+    }
+
+    fn repeat(&mut self, start: usize) -> Res<()> {
+        let lo = self.bound()?;
+        let hi = if !self.take(',') { Some(lo) }
+                 else if self.peek() == Some('}') { None }
+                 else { Some(self.bound()?) };
+        if !self.take('}') || hi.is_some_and(|n| n < lo) { return Err("invalid repetition".into()); }
+        let lazy = self.take('?');
+        let copies = hi.unwrap_or(lo+1);
+        let body = self.regex.code.split_off(start);
+        if body.len() * copies + start > 100000 { return Err("compiled pattern too large".into()); }
+        for k in 0..copies {
+            let base = self.regex.code.len();
+            let delta = base - start;
+            for op in &body {
+                self.regex.code.push(match op {
+                    Inst::Split(a,b) => Inst::Split(a+delta,b+delta),
+                    Inst::Jump(j) => Inst::Jump(j+delta),
+                    _ => op.clone(),
+                });
+            }
+            if k >= lo {
+                if hi.is_none() { self.regex.code.push(Inst::Jump(base)); }
+                let exit = self.regex.code.len();
+                self.regex.code[base] = if lazy { Inst::Split(exit,base+1) }
+                                        else { Inst::Split(base+1,exit) };
+            }
+        }
+        Ok(())
+    }
+
+    // Each branch uses absolute program counters. Insert a jump before
+    // each atom so applying a quantifier never moves compiled subgroups.
+    fn expr(&mut self, insensitive: bool, depth: usize) -> Res<()> {
+        if depth > 128 { return Err("pattern nesting limit".into()); }
+        let mut exits = Vec::new();
+        loop {
+            let branch = self.regex.code.len();
+            self.regex.code.push(Inst::Jump(branch+1));
+            while !matches!(self.peek(), None|Some(')'|'|')) {
+                let i = self.regex.code.len();
+                self.regex.code.push(Inst::Jump(i+1));
+                self.atom(insensitive,depth)?;
+                if self.take('{') {
+                    self.repeat(i)?;
+                } else if matches!(self.peek(),Some('*'|'+'|'?')) {
+                    let mode = self.next()?;
+                    let lazy = self.take('?');
+                    let end = self.regex.code.len();
+                    let exit = if mode == '?' { end } else { end+1 };
+                    let split = if lazy { Inst::Split(exit,i+1) } else { Inst::Split(i+1,exit) };
+                    if mode != '+' { self.regex.code[i] = split.clone(); }
+                    if mode != '?' { self.regex.code.push(split); }
+                }
+            }
+            if !self.take('|') { break; }
+            exits.push(self.regex.code.len());
+            self.regex.code.push(Inst::Jump(0));
+            self.regex.code[branch] = Inst::Split(branch+1, self.regex.code.len());
+        }
+        let end = self.regex.code.len();
+        for i in exits { self.regex.code[i] = Inst::Jump(end); }
+        Ok(())
+    }
+}
+
+impl Regex {
+    pub fn new(s: &str) -> Res<Self> {
+        let text = s.strip_prefix(r"\A(?:").and_then(|s| s.strip_suffix(r")\z")).ok_or("pattern anchors")?;
+        let mut p = Parser {
+            s: text.chars().collect(), pos: 0,
+            regex: Regex { code: Vec::new(), names: HashMap::new(), count: 1 },
+        };
+        p.expr(false, 0)?;
+        if p.peek().is_some() { return Err("unmatched parenthesis".into()); }
+        Ok(p.regex)
+    }
+
+    pub fn is_match(&self, id: &str) -> bool { self.captures(id).is_some() }
+
+    pub fn captures<'a>(&'a self, id: &'a str) -> Option<Captures<'a>> {
+        let mut marks = vec![usize::MAX; self.count*2];
+        marks[0] = 0;
+        marks[1] = id.len();
+        let mut seen = HashSet::new();
+        let mut stack = vec![(0,0,marks)];
+        while let Some((mut pc, mut i, mut spans)) = stack.pop() {
+            while seen.insert((pc,i)) {
+                match self.code.get(pc) {
+                    None => {
+                        if i == id.len() { return Some(Captures { text: id, marks: spans, names: &self.names }); }
+                        break;
+                    }
+                    Some(Inst::Jump(j)) => { pc = *j; continue; }
+                    Some(Inst::Split(a,b)) => {
+                        stack.push((*b,i,spans.clone()));
+                        pc = *a;
+                        continue;
+                    }
+                    Some(Inst::Start) if i != 0 => break,
+                    Some(Inst::End) if i != id.len() => break,
+                    Some(Inst::Mark(slot)) => spans[*slot] = i,
+                    Some(Inst::Char(ranges, neg, fold)) => {
+                        let Some(c) = id[i..].chars().next() else { break };
+                        let fits = |x| ranges.iter().any(|&(a,b)| a <= x && x <= b);
+                        let ok = fits(c) || *fold && (fits(c.to_ascii_uppercase()) || fits(c.to_ascii_lowercase()));
+                        if ok == *neg { break; }
+                        i += c.len_utf8();
+                    }
+                    _ => {}
+                }
+                pc += 1;
+            }
+        }
+        None
+    }
+}

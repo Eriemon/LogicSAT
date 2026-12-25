@@ -109,7 +109,7 @@ Read the status line in addition to the exit code. `BOUNDED N` covers N samples 
 
 ## Repository
 
-- [Rust](rust/) contains the production implementation. [Rattle](rattle/) is reserved for a future independent implementation. See the [roadmap](docs/roadmap.md).
+- [Rust](rust/) contains the production implementation. [Rattle](rattle/) is an independent experimental implementation that passed [506 combinational comparisons and 153 CLI regression tests](docs/rattle/validation.md). See the [roadmap](docs/roadmap.md).
 - [Tests](tests/) contains the public regression suite, RTL fixtures and optional benchmark drivers. The [benchmark format](dataset/README.md) is public. Private inputs, external reference designs and raw run logs are excluded.
 - [Documentation](docs/README.md) covers the implementation, limitations and [release procedure](docs/release/README.md).
 

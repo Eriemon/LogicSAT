@@ -1,0 +1,137 @@
+//! Byte and compression primitives for digital FST blocks.
+use super::Res;
+const LIMIT: usize = 256 * 1024 * 1024;
+
+pub fn take<'a>(src: &mut &'a [u8], n: usize) -> Res<&'a [u8]> {
+    if n > src.len() { return Err("truncated FST".into()); }
+    let (head, tail) = src.split_at(n);
+    *src = tail;
+    Ok(head)
+}
+
+pub fn byte(src: &mut &[u8]) -> Res<u8> { Ok(take(src, 1)?[0]) }
+
+pub fn wide(src: &mut &[u8]) -> Res<u64> {
+    Ok(u64::from_be_bytes(take(src, 8)?.try_into().unwrap()))
+}
+
+pub fn var(src: &mut &[u8]) -> Res<u64> {
+    let mut x = 0;
+    for s in (0..64).step_by(7) {
+        let b = byte(src)?;
+        if s == 63 && b > 1 { break; }
+        x |= ((b & 127) as u64) << s;
+        if b < 128 { return Ok(x); }
+    }
+    Err("FST integer overflow".into())
+}
+
+pub fn put(out: &mut Vec<u8>, mut n: u64) {
+    while n >= 128 {
+        out.push(n as u8 | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+pub fn string(src: &mut &[u8]) -> Res<String> {
+    let n = src.iter().position(|&c| c == 0).ok_or("FST unterminated name")?;
+    let raw = take(src,n+1)?;
+    Ok(std::str::from_utf8(&raw[..n]).map_err(|_| "FST name encoding")?.to_string())
+}
+
+fn length(src: &mut &[u8], base: usize, extend: bool) -> Res<usize> {
+    let mut n = base;
+    loop {
+        let b = byte(src)?;
+        n = n.checked_add(b as usize).ok_or("FST length")?;
+        if !extend || b != 255 { return Ok(n); }
+    }
+}
+
+fn copy(out: &mut Vec<u8>, dist: usize, len: usize, size: usize) -> Res<()> {
+    if dist == 0 || dist > out.len() || len > size - out.len() { return Err("FST match".into()); }
+    for _ in 0..len { out.push(out[out.len()-dist]); }
+    Ok(())
+}
+
+fn lz(mut src: &[u8], size: usize, fast: bool) -> Res<Vec<u8>> {
+    let mut out = Vec::with_capacity(size);
+    let level = src.first().copied().unwrap_or(0) >> 5;
+    if fast && level > 1 { return Err("FastLZ level".into()); }
+    while !src.is_empty() {
+        let mut code = byte(&mut src)? as usize;
+        if fast {
+            if out.is_empty() { code &= 31; }
+            if code < 32 {
+                if code+1 > size-out.len() { return Err("FST literals".into()); }
+                out.extend_from_slice(take(&mut src,code+1)?);
+                continue;
+            }
+            let mut n = (code >> 5) + 2;
+            if n == 9 { n = length(&mut src,n,level==1)?; }
+            let mut dist = ((code & 31) << 8) + byte(&mut src)? as usize + 1;
+            if level == 1 && dist == 8192 {
+                dist += u16::from_be_bytes(take(&mut src,2)?.try_into().unwrap()) as usize;
+            }
+            copy(&mut out,dist,n,size)?;
+        } else {
+            let mut n = code >> 4;
+            if n == 15 { n = length(&mut src,n,true)?; }
+            if n > size-out.len() { return Err("LZ4 literals".into()); }
+            out.extend_from_slice(take(&mut src,n)?);
+            if src.is_empty() { break; }
+            let dist = u16::from_le_bytes(take(&mut src,2)?.try_into().unwrap()) as usize;
+            let mut len = 4+(code & 15);
+            if len == 19 { len = length(&mut src,len,true)?; }
+            copy(&mut out,dist,len,size)?;
+        }
+    }
+    if out.len() != size { return Err("FST decompressed size".into()); }
+    Ok(out)
+}
+
+pub fn unpack(mut src: &[u8], size: usize, mode: u8) -> Res<Vec<u8>> {
+    if size > LIMIT { return Err("FST block limit".into()); }
+    if mode == 0 && src.len() == size { return Ok(src.to_vec()); }
+    if mode == b'4' || mode == b'F' { return lz(src,size,mode == b'F'); }
+    let gzip = mode == b'G';
+    if gzip {
+        let h = take(&mut src,10)?;
+        if h[..3] != [31,139,8] || h[3] & 0xe0 != 0 { return Err("bad gzip header".into()); }
+        if h[3] & 4 != 0 {
+            let n = u16::from_le_bytes(take(&mut src,2)?.try_into().unwrap());
+            take(&mut src,n as usize)?;
+        }
+        for mask in [8,16] {
+            if h[3] & mask != 0 { while byte(&mut src)? != 0 {} }
+        }
+        if h[3] & 2 != 0 { take(&mut src,2)?; }
+    } else {
+        let h = u16::from_be_bytes(take(&mut src,2)?.try_into().unwrap());
+        if h % 31 != 0 || h & 0x0f20 != 0x0800 || h >> 12 > 7 { return Err("bad zlib header".into()); }
+    }
+    let mut out = vec![0; size];
+    let (written,used) = inflate::inflate(src, &mut out).map_err(|_| "bad deflate stream")?;
+    if written != size { return Err("deflate output size".into()); }
+    take(&mut src,used)?;
+    if gzip {
+        let mut crc = u32::MAX;
+        for &x in &out {
+            crc ^= x as u32;
+            for _ in 0..8 { crc = (crc >> 1) ^ if crc & 1 == 1 { 0xedb88320 } else { 0 }; }
+        }
+        if take(&mut src,4)? != (!crc).to_le_bytes() || take(&mut src,4)? != (size as u32).to_le_bytes() {
+            return Err("FST gzip checksum".into());
+        }
+    } else {
+        let (mut a,mut b) = (1u32,0u32);
+        for &x in &out {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        if take(&mut src,4)? != ((b<<16)|a).to_be_bytes() { return Err("FST Adler checksum".into()); }
+    }
+    if !src.is_empty() { return Err("trailing compressed bytes".into()); }
+    Ok(out)
+}

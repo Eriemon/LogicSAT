@@ -5,7 +5,8 @@
 | 路径 | 用途 |
 | --- | --- |
 | `rust/Cargo.toml`、`rust/Cargo.lock`、`rust/src/` | 独立 Rust 产品，程序名为 `logicsat` |
-| `rattle/` | 独立实现的预留范围，Rust 不引用此目录 |
+| [rattle/](../rattle/README.md) | 独立 Rattle 实验版，源码、构建入口与 Rust 分离 |
+| [tests/rattle/](tests/rattle/test_equivalence.md) | 原始 RTL 回放、同机基准和 [SAT 交叉复核](tests/rattle/test_sat.md) |
 | `tests/rust/` | 单元测试与命令行集成测试，Cargo 的测试目标引用这些文件 |
 | `tests/complex_rtl/` | 八组组合及时序样例，在候选端选择是否注入故障 |
 | `tests/benchmark/` | 独立清单驱动和手动批量入口，需要另行准备数据 |

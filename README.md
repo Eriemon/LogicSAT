@@ -108,7 +108,7 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 
 ## 目录与许可
 
-- [Rust](rust/) 是当前产品。[Rattle](rattle/) 预留给将来的独立实现。详见[路线图](docs/roadmap.md)。
+- [Rust](rust/) 是当前发布版。[Rattle](rattle/) 是独立的实验实现，已通过 [506 对组合 RTL 和 153 项命令行回归](docs/rattle/validation.md)。详见[路线图](docs/roadmap.md)。
 - [测试目录](tests/) 提供公开回归、RTL 样例和独立基准驱动。[数据格式](dataset/README.md)公开，私有样本、参考设计和运行日志单独保存。
 - [文档索引](docs/README.md)包含技术说明、适用范围与[发布流程](docs/release/README.md)。
 

@@ -1,0 +1,357 @@
+use std::collections::HashMap;
+
+pub type Word = Vec<u32>;
+
+// A literal is twice its node index, with a complemented low bit.
+#[derive(Default)]
+pub struct Graph {
+    nodes: Vec<(u32, u32, u32)>,
+    unique: HashMap<(u32, u32, u32), u32>,
+    pub inputs: usize,
+    patterns: Vec<u64>,
+    sums: Vec<(Word, Word, Word, u32)>,
+    terms: HashMap<Word, Vec<Word>>,
+}
+
+pub fn number(x: u64, n: usize) -> Word {
+    (0..n).map(|i| if i < 64 { ((x >> i) & 1) as u32 } else { 0 }).collect()
+}
+
+pub fn value(x: &[u32]) -> Option<usize> {
+    let mut v = 0;
+    for &b in x.iter().rev() {
+        if b > 1 || v > usize::MAX / 2 { return None; }
+        v = v * 2 + b as usize;
+    }
+    Some(v)
+}
+
+impl Graph {
+    pub fn new() -> Self {
+        let mut g = Self::default();
+        g.nodes.push((0, 0, 0));
+        g
+    }
+
+    pub fn input(&mut self) -> u32 {
+        self.nodes.push((0, self.inputs as u32, 0));
+        self.patterns.push(0);
+        self.inputs += 1;
+        (self.nodes.len() as u32 - 1) * 2
+    }
+
+    pub fn port_bit(&mut self, port: usize, bit: usize) -> u32 {
+        let id = self.input();
+        let lane = 1u64 << (port % 16);
+        self.patterns[self.inputs - 1] = if bit == 0 { 65535 } else { lane };
+        id
+    }
+
+    fn gate(&mut self, op: u32, a: u32, b: u32) -> u32 {
+        let key = (op, a.min(b), a.max(b));
+        if let Some(&id) = self.unique.get(&key) { return id; }
+        let id = self.nodes.len() as u32 * 2;
+        self.nodes.push(key);
+        self.unique.insert(key, id);
+        id
+    }
+
+    pub fn and(&mut self, a: u32, b: u32) -> u32 {
+        if a == 0 || b == 0 || a == (b ^ 1) { return 0; }
+        if a == 1 || a == b { return b; }
+        if b == 1 { return a; }
+        self.gate(1, a, b)
+    }
+
+    pub fn or(&mut self, a: u32, b: u32) -> u32 {
+        self.and(a ^ 1, b ^ 1) ^ 1
+    }
+
+    pub fn xor(&mut self, a: u32, b: u32) -> u32 {
+        if a < 2 { return a ^ b; }
+        if b < 2 { return a ^ b; }
+        if a / 2 == b / 2 { return a ^ b; }
+        self.gate(2, a & !1, b & !1) ^ ((a ^ b) & 1)
+    }
+
+    pub fn mux(&mut self, s: u32, a: u32, b: u32) -> u32 {
+        if s == 1 || a == b { return a; }
+        if s == 0 { return b; }
+        if a == 1 { return self.or(s, b); }
+        if b == 1 { return self.or(s ^ 1, a); }
+        if a == (b ^ 1) { return self.xor(s, b); }
+        let l = self.and(s, a);
+        let r = self.and(s ^ 1, b);
+        self.or(l, r)
+    }
+
+    pub fn select(&mut self, s: u32, a: &[u32], b: &[u32]) -> Word {
+        a.iter().zip(b).map(|(&x, &y)| self.mux(s, x, y)).collect()
+    }
+
+    pub fn any(&mut self, x: &[u32]) -> u32 {
+        x.iter().fold(0, |a, &b| self.or(a, b))
+    }
+
+    pub fn diff(&mut self, x: &[u32], y: &[u32]) -> u32 {
+        assert_eq!(x.len(), y.len());
+        if x == y { return 0; }
+        if let Some(left) = self.terms.get(x) {
+            if self.terms.get(y) == Some(left) { return 0; }
+        }
+        let mut d = 0;
+        for (&a, &b) in x.iter().zip(y) {
+            let t = self.xor(a, b);
+            d = self.or(d, t);
+        }
+        d
+    }
+
+    pub fn less(&mut self, x: &[u32], y: &[u32]) -> u32 {
+        // For unsigned n-bit addition, (a+b mod 2^n) < b iff the carry is set.
+        for (sum, a, b, carry) in self.sums.iter().rev() {
+            if sum.as_slice() == x && (a.as_slice() == y || b.as_slice() == y) {
+                return *carry;
+            }
+        }
+        let mut c = 0;
+        for (&a, &b) in x.iter().zip(y) {
+            let different = self.xor(a, b);
+            c = self.mux(different, b, c);
+        }
+        c
+    }
+
+    pub fn add(&mut self, x: &[u32], y: &[u32], sub: bool) -> Word {
+        let mut c = sub as u32;
+        let mut sum = Vec::with_capacity(x.len());
+        for (&a, &bit) in x.iter().zip(y) {
+            let b = bit ^ sub as u32;
+            let p = self.xor(a, b);
+            sum.push(self.xor(p, c));
+            // When p is false both inputs agree. Canonicalize their
+            // representative so a+b and b+a reuse the same carry chain.
+            c = self.mux(p, c, a.min(b));
+        }
+        if !sub && sum != x && sum != y {
+            if c > 1 { self.sums.push((sum.clone(), x.to_vec(), y.to_vec(), c)); }
+            // Equality of full-width multisets proves equality modulo 2^n.
+            if x.len() >= 8 && !self.terms.contains_key(&sum) {
+                let mut terms = Vec::new();
+                for operand in [x, y] {
+                    if let Some(old) = self.terms.get(operand) {
+                        terms.extend_from_slice(old);
+                    } else { terms.push(operand.to_vec()); }
+                }
+                if terms.len() <= 64 {
+                    terms.sort_unstable();
+                    self.terms.insert(sum.clone(), terms);
+                }
+            }
+        }
+        sum
+    }
+
+    pub fn mul(&mut self, x: &[u32], y: &[u32]) -> Word {
+        let n = x.len();
+        let used_x = x.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        let used_y = y.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+        if used_x == 0 || used_y == 0 { return vec![0; n]; }
+        let mut rows = Vec::new();
+        for (k, &bit) in y[..used_y].iter().enumerate() {
+            let mut row = vec![0; k];
+            for &a in &x[..n-k] { row.push(self.and(a, bit)); }
+            rows.push(row);
+        }
+        let mut span = 1;
+        while rows.len() > 1 {
+            span *= 2;
+            let mut next = Vec::new();
+            for (i, pair) in rows.chunks(2).enumerate() {
+                if pair.len() == 1 { next.push(pair[0].clone()); }
+                else {
+                    let mut sum = self.add(&pair[0], &pair[1], false);
+                    // Each subtree multiplies by a fragment below 2^end.
+                    let end = used_y.min((i + 1) * span);
+                    sum[n.min(used_x + end)..].fill(0);
+                    next.push(sum);
+                }
+            }
+            rows = next;
+        }
+        rows.pop().unwrap()
+    }
+
+    fn evaluate(&self, inputs: &[u64], bits: &mut [u64]) {
+        for (i, &(op, a, b)) in self.nodes.iter().enumerate().skip(1) {
+            bits[i] = match op {
+                0 => inputs[a as usize],
+                1 => read(&bits, a) & read(&bits, b),
+                _ => read(&bits, a) ^ read(&bits, b),
+            };
+        }
+    }
+
+    pub fn simulate(&self, inputs: &[u64]) -> Vec<u64> {
+        let mut bits = vec![0; self.nodes.len()];
+        self.evaluate(inputs, &mut bits);
+        bits
+    }
+
+    // A sample can only establish a difference. Equality needs an exact zero root.
+    pub fn witness(&self, root: u32) -> Result<Option<Vec<u64>>, String> {
+        if root == 0 { return Ok(None); }
+        if self.inputs <= 13 {
+            let mut input = vec![0u64; self.inputs];
+            let mut bits = vec![0; self.nodes.len()];
+            let lanes = [0xaaaaaaaaaaaaaaaau64, 0xcccccccccccccccc, 0xf0f0f0f0f0f0f0f0,
+                         0xff00ff00ff00ff00, 0xffff0000ffff0000, 0xffffffff00000000];
+            for base in (0..(1usize << self.inputs)).step_by(64) {
+                for (i, x) in input.iter_mut().enumerate() {
+                    *x = if i < 6 { lanes[i] } else if (base >> i) & 1 != 0 { u64::MAX } else { 0 };
+                }
+                self.evaluate(&input, &mut bits);
+                let hits = read(&bits, root);
+                if hits != 0 {
+                    for x in &mut input { *x = (*x >> hits.trailing_zeros()) & 1; }
+                    return Ok(Some(input));
+                }
+            }
+            return Ok(None);
+        }
+        let mut seed = 1311768467463790320u64;
+        let mut input = Vec::new();
+        for i in 0..self.inputs {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let pattern = 1 | (1 << (1 + i % 31)) | (self.patterns[i] << 32);
+            input.push((seed & !0x0000ffffffffffff) | pattern);
+        }
+        let hits = read(&self.simulate(&input), root);
+        if hits != 0 {
+            let k = hits.trailing_zeros();
+            for x in &mut input { *x = (*x >> k) & 1; }
+            return Ok(Some(input));
+        }
+        // Arithmetic proofs can close wide cones without exploring a BDD
+        // or learning thousands of clauses before starting the same work again.
+        if self.inputs >= 24 && self.nodes.len() > 400 && self.terms.len() >= 4 {
+            return Err("use modular arithmetic and division proofs".into());
+        }
+        let mut bdd = Bdd::default();
+        bdd.nodes.push((u32::MAX, 0, 0));
+        let mut map = vec![u32::MAX; self.nodes.len()];
+        map[0] = 0;
+        let mut r = bdd.lift(&self.nodes, root, &mut map, 0)?;
+        if r == 0 { return Ok(None); }
+        input.fill(0);
+        while r > 1 {
+            let (var, lo, hi) = bdd.nodes[(r / 2) as usize];
+            let take = lo == (r & 1);
+            input[var as usize] = take as u64;
+            r = (if take { hi } else { lo }) ^ (r & 1);
+        }
+        if r != 1 || read(&self.simulate(&input), root) & 1 == 0 {
+            return Err("witness replay failed".into());
+        }
+        Ok(Some(input))
+    }
+
+    // One lane per possible deletion. Only commit changes that preserve
+    // the observed difference, then retest earlier bits after each pass.
+    pub fn minimize(&self, root: u32, model: &mut [u64]) {
+        let mut values = vec![0; self.nodes.len()];
+        let mut lanes = vec![0; model.len()];
+        loop {
+            let mut changed = false;
+            let ones: Vec<usize> = (0..model.len()).filter(|&i| model[i] != 0).collect();
+            for batch in ones.chunks(64) {
+                for (x, &b) in lanes.iter_mut().zip(model.iter()) {
+                    *x = if b == 0 { 0 } else { u64::MAX };
+                }
+                for (j, &i) in batch.iter().enumerate() { lanes[i] ^= 1 << j; }
+                self.evaluate(&lanes, &mut values);
+                let good = read(&values, root) & (u64::MAX >> (64 - batch.len()));
+                if good == 0 { continue; }
+                for (j, &i) in batch.iter().enumerate() {
+                    if (good >> j) & 1 != 0 { lanes[i] = 0; }
+                    else { lanes[i] = u64::MAX; }
+                }
+                self.evaluate(&lanes, &mut values);
+                if read(&values, root) & 1 != 0 {
+                    for &i in batch { model[i] = lanes[i] & 1; }
+                    changed = true;
+                } else if (good.trailing_zeros() as usize) < batch.len() {
+                    model[batch[good.trailing_zeros() as usize]] = 0;
+                    changed = true;
+                }
+            }
+            if !changed { break; }
+        }
+    }
+
+}
+
+pub fn read(bits: &[u64], id: u32) -> u64 {
+    let b = bits[(id / 2) as usize];
+    if id & 1 == 0 { b } else { !b }
+}
+
+#[derive(Default)]
+struct Bdd {
+    nodes: Vec<(u32, u32, u32)>,
+    unique: HashMap<(u32, u32, u32), u32>,
+    cache: HashMap<(u32, u32, u32), u32>,
+}
+
+impl Bdd {
+    fn make(&mut self, var: u32, lo: u32, hi: u32) -> Result<u32, String> {
+        if lo == hi { return Ok(lo); }
+        let sign = lo & 1;
+        let key = (var, lo ^ sign, hi ^ sign);
+        if let Some(&id) = self.unique.get(&key) { return Ok(id ^ sign); }
+        if self.nodes.len() >= 8192 { return Err("BDD node limit".into()); }
+        let id = self.nodes.len() as u32 * 2;
+        self.nodes.push(key);
+        self.unique.insert(key, id);
+        Ok(id ^ sign)
+    }
+
+    fn apply(&mut self, op: u32, x: u32, y: u32, depth: usize) -> Result<u32, String> {
+        let a = x.min(y);
+        let b = x.max(y);
+        if a < 2 {
+            return Ok(if op == 2 { a ^ b } else if a == 0 { 0 } else { b });
+        }
+        if a / 2 == b / 2 {
+            return Ok(if op == 2 { a ^ b } else if a == b { a } else { 0 });
+        }
+        if depth > 512 || self.cache.len() > 1000000 { return Err("BDD apply limit".into()); }
+        let key = (op, a, b);
+        if let Some(&id) = self.cache.get(&key) { return Ok(id); }
+        let (i, l, h) = self.nodes[(a / 2) as usize];
+        let (j, p, q) = self.nodes[(b / 2) as usize];
+        let (al, ah) = if i <= j { (l ^ (a & 1), h ^ (a & 1)) } else { (a, a) };
+        let (bl, bh) = if j <= i { (p ^ (b & 1), q ^ (b & 1)) } else { (b, b) };
+        let lo = self.apply(op, al, bl, depth + 1)?;
+        let hi = self.apply(op, ah, bh, depth + 1)?;
+        let r = self.make(i.min(j), lo, hi)?;
+        self.cache.insert(key, r);
+        Ok(r)
+    }
+
+    fn lift(&mut self, graph: &[(u32, u32, u32)], lit: u32, map: &mut [u32], depth: usize) -> Result<u32, String> {
+        let i = (lit / 2) as usize;
+        if depth > 1024 { return Err("logic depth limit".into()); }
+        if map[i] == u32::MAX {
+            let (op, a, b) = graph[i];
+            map[i] = if op == 0 { self.make(a, 0, 1)? } else {
+                let x = self.lift(graph, a, map, depth + 1)?;
+                let y = self.lift(graph, b, map, depth + 1)?;
+                self.apply(op, x, y, 0)?
+            };
+        }
+        Ok(map[i] ^ (lit & 1))
+    }
+}

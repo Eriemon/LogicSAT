@@ -1,0 +1,278 @@
+"""Cross-check the standalone CLI. Run from the repository root on Linux."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path.cwd()
+RATTLE = ROOT / "rattle/logicsat"
+RUST = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "rust/target/release/logicsat"
+GOLD = "tests/complex_rtl/test_gold.sv"
+GATE = "tests/complex_rtl/test_gate.sv"
+FIRST = dict(sat_mac=1, shift32=1, rr8=1, secded13=1, crc16_stream=2, elastic_pipe=4, dual_ram=2, fifo4=6)
+
+
+def require(ok, detail):
+    if not ok:
+        raise AssertionError(detail)
+
+
+def execute(tool, args, expected, code=0):
+    start = time.perf_counter_ns()
+    proc = subprocess.run([tool, *args], capture_output=True, timeout=15)
+    ms = (time.perf_counter_ns() - start) / 1e6
+    lines = proc.stdout.decode().splitlines()
+    status = [line for line in lines if line.startswith("s ")]
+    if len(status) == 1 and status[0].startswith("s INDUCTIVE "):
+        status = ["s INDUCTIVE"]
+    require(proc.returncode == code and status == (["s " + e for e in expected] if expected else []),
+            (tool, args, proc.returncode, lines[:5], proc.stderr[:300]))
+    return ms, lines
+
+
+def replay(tmp, top, lines, last):
+    """Use Icarus on each original file. Check every bit before each rising edge."""
+    frames = {i: {} for i in range(1, last + 1)}
+    for line in lines:
+        if line.startswith("v "):
+            _, i, name, *bits = line.split()
+            if last > 1 and (i == "0" or name in ("clk", "clk$sample")):
+                continue
+            require(name not in frames[int(i)], line)
+            frames[int(i)][name] = [b.split("=")[-1] for b in bits]
+    require(any(line.startswith(f"c first_diff frame={last} ") for line in lines), lines[:3])
+    if last > 1:
+        require("v 0 rst 1" in lines, top)
+        for i in range(last+1):
+            require(f"v {i} clk 0->1" in lines, (top, i))
+    for side, path in enumerate([GOLD, GATE]):
+        body = ["module tb;"]
+        pins = []
+        for name, values in frames[1].items():
+            kind = "reg" if len(values) == 1 else "wire"
+            body.append(f"{kind} [{len(values[0])-1}:0] {name};")
+            pins.append(f".{name}({name})")
+        if last > 1:
+            pins.append(".clk(clk)")
+            body.append("reg clk;")
+        body += [f"{top} dut({','.join(pins)});", "initial begin"]
+        if last > 1:
+            body.append("clk=0; rst=1; #1; clk=1; #1; clk=0;")
+        for i, pins in frames.items():
+            require(pins.keys() == frames[1].keys(), top)
+            for name, values in pins.items():
+                if len(values) == 1:
+                    body.append(f"{name}={len(values[0])}'b{values[0]};")
+            body.append("#1;")
+            differing = []
+            for name, values in pins.items():
+                if len(values) == 2:
+                    val = values[side]
+                    body.append(f"if ({name} !== {len(val)}'b{val}) $fatal(1,\"{top} {i} {name}\");")
+                    if values[0] != values[1]:
+                        differing.append(name)
+            require(bool(differing) == (i == last), (top, i))
+            if last > 1:
+                body.append("clk=1; #1; clk=0;")
+        require("signals=" + ",".join(differing) == lines[1].split()[-1], lines[1])
+        body += ["$finish;", "end", "endmodule"]
+        bench = tmp / "replay.sv"
+        bench.write_text("\n".join(body))
+        image = tmp / "sim"
+        subprocess.run(["iverilog", "-g2012", "-s", "tb", "-o", image,
+                        *(["-DINJECT_FAULT=1"] if side else []), path, bench], check=True, timeout=10)
+        subprocess.run(["vvp", image], check=True, timeout=10, stdout=subprocess.PIPE)
+
+
+def public(tmp):
+    checks = []
+    for top, last in FIRST.items():
+        for fault in (False, True):
+            mode = "induct" if last > 1 and not fault else "equiv"
+            args = [mode, top, GOLD, "--", GATE]
+            if fault:
+                args.append("-DINJECT_FAULT=1")
+            if last > 1:
+                args += ["-reset", "rst", "1"]
+                if fault:
+                    for exe in (RATTLE, RUST):
+                        execute(exe, args + ["-seq", str(last-1), "-verify"], [f"BOUNDED {last-1}"])
+                    args += ["-seq", "10"]
+            args.append("-verify")
+            expected = "COUNTEREXAMPLE" if fault else "INDUCTIVE" if last > 1 else "EQUIVALENT"
+            for exe in (RATTLE, RUST):
+                _, lines = execute(exe, args, [expected], int(fault))
+                if fault and exe == RATTLE:
+                    replay(tmp, top, lines, last)
+            checks.append((top, fault, args, expected))
+    return checks
+
+
+def adversarial(tmp):
+    a, b = tmp / "a.sv", tmp / "b.sv"
+    head = "module m(input [3:0] a,b, output [4:0] y); "
+    a.write_text(head + "assign y=a+b; endmodule")
+    args = ["equiv", "m", str(a), "--", str(b), "-verify"]
+    for source in ["assign y=a;", "assign y=(a+b)^5'd16;", "assign y=(a+b)&5'd15;"]:
+        b.write_text(head + source + " endmodule")
+        execute(RATTLE, args, ["COUNTEREXAMPLE"], 1)
+    # The general path handles constants, division and out-of-range selects
+    # using the same default two-state interpretation as the Rust release.
+    for source in ["assign y=5'bx;", "assign y=a[4];", "assign y=a/b;", "assign y=a[b];"]:
+        b.write_text(head + source + " endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, args, ["COUNTEREXAMPLE"], 1)
+    for source in ["", "assign y=missing;", "assign y=a; assign y=b;"]:
+        b.write_text(head + source + " endmodule")
+        execute(RATTLE, args, [], 2)
+    b.write_text(head + "assign y=b+a; endmodule")
+    execute(RATTLE, args, ["EQUIVALENT"])
+    execute(RATTLE, args + ["-not-a-flag"], [], 2)
+    reg = head.replace("output ", "output reg ")
+    for form in ("always @(a,b) y <= a+b;", "always_comb {y[4],y[3:0]} = b+a;",
+                 "always @* if ((0-1)<0) y=a+b; else y=0;"):
+        b.write_text(reg + form + " endmodule")
+        execute(RATTLE, args, ["EQUIVALENT"])
+    b.write_text(reg + "always @(a) y=a+b; endmodule")
+    for tool in (RUST, RATTLE):
+        execute(tool, args, ["EQUIVALENT"])
+    for form in ("always @(a,b) begin y<=a; y<=y+b; end",
+                 "always @* if(a) y=b;", "always @* case(a) 4'd0:y=b; endcase"):
+        b.write_text(reg + form + " endmodule")
+        execute(RATTLE, args, [], 2)
+    b.write_text("module m #(parameter W=4)(input [W-1:0] a,b, output [W:0] y); "
+                 "assign y=(a+b) + ((W-5)<0 ? 0 : 1); endmodule")
+    execute(RATTLE, args, ["EQUIVALENT"])
+    # A rare difference that is missed by simple all-zero and all-one probes.
+    wide = "module m(input [31:0] a, output y); assign y="
+    a.write_text(wide + "1'b0; endmodule")
+    b.write_text(wide + "a==32'h76a24de9; endmodule")
+    _, lines = execute(RATTLE, args, ["COUNTEREXAMPLE"], 1)
+    require("v 1 a " + format(0x76A24DE9, "032b") in lines, lines)
+    sync = "module m(input clk,rst,a, output reg y); always @(posedge clk) if(rst) y<=0; else y<="
+    a.write_text(sync + "a; endmodule")
+    b.write_text(sync + "~a; endmodule")
+    for exe in (RUST, RATTLE):
+        _, lines = execute(exe, ["induct", *args[1:], "-reset", "rst", "1"], [], 1)
+        require(any(line.startswith("UNKNOWN") for line in lines), lines)
+
+
+def interchange(tmp):
+    """Require both directions of FST interchange and captured EQY pin names."""
+    (tmp / "d.v").write_text(
+        "module test(input clk,rst,output reg [15:0] q,output [15:0] copy); "
+        "assign copy=q; always @(posedge clk) if (rst) q<=0; else q<=q+1; endmodule")
+    prefix = "read_verilog d.v\nprep -top test\nsim -clock clk "
+    (tmp / "write.ys").write_text(prefix + "-reset rst -n 4096 -fst wave.fst\n")
+    (tmp / "read.ys").write_text(prefix + "-scope test -r wave.fst -sim-cmp\n")
+    for writer, reader in ((RUST, RATTLE), (RATTLE, RUST)):
+        subprocess.run([writer, "-s", "write.ys"], cwd=tmp, timeout=15, capture_output=True, check=True)
+        reply = subprocess.run([reader, "-s", "read.ys"], cwd=tmp, timeout=15, capture_output=True, check=True)
+        require(b"samples=8193 comparisons=16386 " in reply.stdout, reply.stdout)
+        (tmp / "wave.fst").unlink()
+    for module, port in (("g", "lane_42"), ("i", "pin42")):
+        (tmp / (module + ".v")).write_text(
+            f"module {module}(input d, output {port});assign {port}=d;endmodule")
+    job = ("[gold]\nread_verilog g.v\nprep -top g\n[gate]\nread_verilog i.v\nprep -top i\n"
+           "[match *]\nnodefault\ngold-match d\nfinal-gold-match /lane_(?P<idx>[0-9]{2})/ pin\\g<idx>\n"
+           "[strategy proof]\nuse sat\ndepth 2\n")
+    (tmp / "pins.eqy").write_text(job)
+    for exe in (RUST, RATTLE):
+        subprocess.run([exe, "eqy", "pins.eqy"], cwd=tmp, capture_output=True, timeout=15, check=True)
+
+
+def private():
+    counts = {}
+    matched = []
+    for line in Path("dataset/manifest.jsonl").read_text().splitlines():
+        row = json.loads(line)
+        if row["task"] != "equiv" or row["origin"].get("kind") != "comb":
+            continue
+        cmd = [RATTLE, *row["argv"], "-verify"]
+        p = subprocess.run(cmd, cwd="dataset", capture_output=True, text=True, timeout=15)
+        group = counts.setdefault(row["family"], {})
+        result = row["expect"]
+        require(p.returncode == int(result == "counterexample") and
+                [line for line in p.stdout.splitlines() if line.startswith("s ")] == ["s " + result.upper()],
+                (row["id"], p))
+        if result == "counterexample":
+            fixed = []
+            outputs = {}
+            for line in p.stdout.splitlines():
+                if not line.startswith("v 1 "):
+                    continue
+                _, _, name, *values = line.split()
+                if len(values) == 1:
+                    bits = values[0]
+                    require(set(bits) <= {"0", "1"}, (row["id"], line))
+                    fixed.extend(["-set", name, f"{len(bits)}'b{bits}"])
+                else:
+                    outputs[name] = values
+            replayed = subprocess.run([RUST, *row["argv"], *fixed, "-verify"], cwd="dataset",
+                                      capture_output=True, text=True, timeout=15)
+            actual = {v[2]: v[3:] for v in map(str.split, replayed.stdout.splitlines())
+                      if len(v) == 5 and v[:2] == ["v", "1"]}
+            require(replayed.returncode == 1 and "s COUNTEREXAMPLE" in replayed.stdout.splitlines()
+                    and outputs and actual == outputs, (row["id"], outputs, actual, replayed.stderr[:160]))
+        matched.append(row)
+        group[result] = group.get(result, 0) + 1
+    require(len(matched) == 506 and len({r["id"] for r in matched}) == 506, counts)
+    print(json.dumps(dict(groups=counts)))
+    rows = []
+    for row in matched:
+        times = {RUST: [], RATTLE: []}
+        for i in range(4):
+            for exe in ([RUST, RATTLE] if i % 2 else [RATTLE, RUST]):
+                start = time.perf_counter_ns()
+                p = subprocess.run([exe, *row["argv"], "-verify"], cwd="dataset",
+                                   capture_output=True, timeout=15)
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                require(p.returncode == int(row["expect"] == "counterexample") and
+                        [line for line in p.stdout.decode().splitlines() if line.startswith("s ")]
+                        == ["s " + row["expect"].upper()], (row["id"], exe, p.stderr[:100]))
+                if i:
+                    times[exe].append(elapsed)
+        rust, rattle = [statistics.median(v) for v in times.values()]
+        rows.append(dict(id=row["id"], result=row["expect"], rust=rust, rattle=rattle, ratio=rust/rattle,
+                         samples={"rust": times[RUST], "rattle": times[RATTLE]}))
+    if rows:
+        print("> INFO: [private] matched={} faster={} geomean={:.3f}x total_ms={:.3f}/{:.3f}".format(
+            len(rows), sum(r["ratio"] > 1 for r in rows), statistics.geometric_mean(r["ratio"] for r in rows),
+            sum(r["rust"] for r in rows), sum(r["rattle"] for r in rows)))
+    return rows
+
+
+def benchmark(checks, paired):
+    report = {"cpu": sorted(os.sched_getaffinity(0)), "sha256": {}, "cases": [], "paired": paired}
+    for path in [RUST, RATTLE, Path(GOLD), Path(GATE)]:
+        report["sha256"][path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    require(len(report["cpu"]) == 1, "pin to one CPU using taskset")
+    for top, fault, args, expected in checks:
+        samples = {"rust": [], "rattle": []}
+        for i in range(12):
+            order = [(RUST, "rust"), (RATTLE, "rattle")]
+            for exe, label in (order if i % 2 else reversed(order)):
+                ms, _ = execute(exe, args, [expected], int(fault))
+                if i:
+                    samples[label].append(ms)
+        rust, rattle = map(statistics.median, samples.values())
+        report["cases"].append(dict(top=top, fault=fault, rust=rust, rattle=rattle,
+                                    ratio=rust/rattle, samples=samples))
+        print(f"> INFO: [ms] {top} {fault} {rust:.4f} {rattle:.4f} {rust/rattle:.3f}x")
+    output = Path("results/rattle")
+    output.mkdir(exist_ok=True, parents=True)
+    (output / "benchmark.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as directory:
+        adversarial(Path(directory))
+        interchange(Path(directory))
+        tasks = public(Path(directory))
+    pairs = private() if Path("dataset/manifest.jsonl").is_file() else []
+    benchmark(tasks, pairs)

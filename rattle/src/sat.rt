@@ -1,0 +1,281 @@
+use std::fmt::Write;
+
+type Row = Vec<usize>;
+type Formula = Vec<Row>;
+type Res<T> = Result<T, String>;
+const NONE: usize = usize::MAX;
+
+// For each variable 2*v is positive and 2*v+1 negative. Zero is reserved.
+fn parse(text: &str) -> Res<(usize, Formula)> {
+    let mut n = None;
+    let mut count = 0;
+    let mut db = Vec::new();
+    let mut row = Vec::new();
+    for line in text.lines() {
+        let mut t = line.split_ascii_whitespace();
+        let first = match t.next() {
+            None | Some("c") => continue,
+            Some(x) => x,
+        };
+        if n.is_none() {
+            if first != "p" || t.next() != Some("cnf") { return Err("expected p cnf".into()); }
+            let vars: usize = t.next().ok_or("missing size")?.parse().map_err(|_| "variable count")?;
+            count = t.next().ok_or("missing count")?.parse::<usize>().map_err(|_| "clause count")?;
+            if vars > 2000000 || count > 5000000 || t.next().is_some() { return Err("invalid size".into()); }
+            n = Some(vars);
+            continue;
+        }
+        for token in line.split_ascii_whitespace() {
+            let lit = token.parse::<i32>().map_err(|_| "bad literal")?;
+            let v = lit.unsigned_abs() as usize;
+            if v > n.unwrap() { return Err("literal outside domain".into()); }
+            if v == 0 {
+                db.push(std::mem::take(&mut row));
+            } else { row.push(v * 2 + (lit < 0) as usize); }
+        }
+    }
+    if !row.is_empty() || count != db.len() { return Err("incomplete formula".into()); }
+    Ok((n.ok_or("missing header")?, db))
+}
+
+struct Engine {
+    db: Formula,
+    watch: Vec<Vec<(usize, usize)>>,
+    binary: Vec<Vec<(usize, usize)>>,
+    truth: Vec<i8>,
+    trail: Row,
+    next: usize,
+    cuts: Row,
+    reason: Row,
+    level: Row,
+}
+
+impl Engine {
+    fn new(n: usize) -> Self {
+        Self {
+            db: Vec::new(), watch: vec![Vec::new(); 2*n+2], binary: vec![Vec::new(); 2*n+2],
+            truth: vec![0; 2*n+2],
+            trail: Vec::new(), next: 0, cuts: Vec::new(), reason: vec![NONE; n+1], level: vec![0; n+1],
+        }
+    }
+
+    fn force(&mut self, x: usize, reason: usize) -> bool {
+        if self.truth[x] != 0 { return self.truth[x] > 0; }
+        self.truth[x] = 1;
+        self.truth[x ^ 1] = -1;
+        self.trail.push(x);
+        self.level[x/2] = self.cuts.len();
+        self.reason[x/2] = reason;
+        true
+    }
+
+    fn rewind(&mut self, end: usize) {
+        while self.trail.len() > end {
+            let x = self.trail.pop().unwrap();
+            self.truth[x] = 0;
+            self.truth[x ^ 1] = 0;
+        }
+        self.next = self.next.min(end);
+    }
+
+    fn attach(&mut self, row: Row) -> usize {
+        let id = self.db.len();
+        if row.len() == 2 {
+            self.binary[row[0]].push((row[1], id));
+            self.binary[row[1]].push((row[0], id));
+        } else if row.len() > 2 {
+            self.watch[row[0]].push((id, row[1]));
+            self.watch[row[1]].push((id, row[0]));
+        }
+        self.db.push(row);
+        id
+    }
+
+    fn permanent(&mut self, original: &[usize]) -> bool {
+        let mut row = Vec::with_capacity(original.len());
+        for &x in original {
+            if self.truth[x] > 0 { return true; }
+            if self.truth[x] == 0 { row.push(x); }
+        }
+        row.sort_unstable();
+        row.dedup();
+        if row.windows(2).any(|p| p[0] == (p[1] ^ 1)) { return true; }
+        match row.len() {
+            0 => false,
+            1 => self.force(row[0], NONE),
+            _ => { self.attach(row); true }
+        }
+    }
+
+    fn propagate(&mut self) -> Option<usize> {
+        while self.next < self.trail.len() {
+            let dead = self.trail[self.next] ^ 1;
+            self.next += 1;
+            for k in 0..self.binary[dead].len() {
+                let (lit, reason) = self.binary[dead][k];
+                if self.truth[lit] <= 0 && !self.force(lit, reason) { return Some(reason); }
+            }
+            let mut i = 0;
+            while i < self.watch[dead].len() {
+                let (id, blocker) = self.watch[dead][i];
+                if self.truth[blocker] == 1 {
+                    i += 1;
+                    continue;
+                }
+                let row = &mut self.db[id];
+                if row[0] == dead { row.swap(0, 1); }
+                let other = row[0];
+                self.watch[dead][i].1 = other;
+                if self.truth[other] <= 0 {
+                    let mut j = 2;
+                    while j < row.len() && self.truth[row[j]] < 0 { j += 1; }
+                    if j < row.len() {
+                        row.swap(1, j);
+                        self.watch[dead].swap_remove(i);
+                        self.watch[row[1]].push((id, other));
+                        continue;
+                    }
+                    if !self.force(other, id) { return Some(id); }
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    // Walk the implication graph backwards to the first unique implication point.
+    fn learn(&self, mut id: usize, marks: &mut Row, epoch: usize, activity: &mut Row) -> (Row, usize) {
+        let mut row = vec![0];
+        let mut open = 0;
+        let mut i = self.trail.len();
+        loop {
+            for &lit in &self.db[id] {
+                let v = lit / 2;
+                if self.level[v] == 0 || marks[v] == epoch { continue; }
+                marks[v] = epoch;
+                activity[v] += 8;
+                if self.level[v] == self.cuts.len() { open += 1; }
+                else { row.push(lit); }
+            }
+            while marks[self.trail[i-1]/2] != epoch { i -= 1; }
+            i -= 1;
+            let pivot = self.trail[i];
+            open -= 1;
+            if open == 0 {
+                row[0] = pivot ^ 1;
+                // Antecedents precede the implied literal on the trail, so
+                // removing several covered implications cannot form a cycle.
+                let mut kept = 1;
+                let mut back = 0;
+                for j in 1..row.len() {
+                    let lit = row[j];
+                    let reason = self.reason[lit/2];
+                    if reason != NONE && self.db[reason].iter().all(|&x|
+                        self.level[x/2] == 0 || marks[x/2] == epoch) { continue; }
+                    row[kept] = lit;
+                    if self.level[lit/2] > back {
+                        back = self.level[lit/2];
+                        row.swap(1, kept);
+                    }
+                    kept += 1;
+                }
+                row.truncate(kept);
+                return (row, back);
+            }
+            id = self.reason[pivot/2];
+        }
+    }
+}
+
+fn replay(n: usize, db: &[Row], proof: &[Row]) -> Res<()> {
+    if proof.is_empty() || !proof.last().unwrap().is_empty() { return Err("missing final contradiction".into()); }
+    let mut check = Engine::new(n);
+    let mut failed = !db.iter().all(|r| check.permanent(r)) || check.propagate().is_some();
+    for (i, row) in proof.iter().enumerate() {
+        if row.is_empty() && i + 1 != proof.len() { return Err("trailing proof".into()); }
+        if failed { continue; }
+        let base = check.trail.len();
+        let conflict = row.iter().any(|&x| !check.force(x ^ 1, NONE)) || check.propagate().is_some();
+        if !conflict { return Err(format!("invalid RUP step {}", i+1)); }
+        check.rewind(base);
+        failed = !check.permanent(row) || check.propagate().is_some();
+    }
+    Ok(())
+}
+
+pub fn solve(n: usize, db: &[Row], limit: usize) -> Res<(Option<Vec<u64>>, Formula)> {
+    let mut e = Engine::new(n);
+    let mut marks = vec![0; n+1];
+    let mut activity = vec![0; n+1];
+    let mut phase = vec![1; n+1];
+    let mut proof = Vec::new();
+    let ready = db.iter().all(|r| e.permanent(r));
+    for row in &e.db {
+        for &x in row { activity[x/2] += 1; }
+    }
+    let mut order: Row = (1..=n).filter(|&v| activity[v] > 0).collect();
+    let mut cursor = 0;
+    let mut reorder = true;
+    while ready {
+        if let Some(id) = e.propagate() {
+            if e.cuts.is_empty() { break; }
+            if proof.len() >= limit { return Err("SAT conflict limit".into()); }
+            let (row, back) = e.learn(id, &mut marks, proof.len()+1, &mut activity);
+            for &x in &e.trail[e.cuts[back]..] { phase[x/2] = x & 1; }
+            e.rewind(e.cuts[back]);
+            e.cuts.truncate(back);
+            let implied = row[0];
+            let reason = e.attach(row.clone());
+            if !e.force(implied, reason) { return Err("invalid backjump".into()); }
+            proof.push(row);
+            cursor = 0;
+            if proof.len() % 64 == 0 {
+                for a in &mut activity { *a /= 2; }
+                reorder = true;
+            }
+        } else {
+            if reorder {
+                order.sort_unstable_by_key(|&v| usize::MAX - activity[v]);
+                reorder = false;
+            }
+            while cursor < order.len() && e.truth[2*order[cursor]] != 0 { cursor += 1; }
+            if cursor == order.len() {
+                let model: Vec<u64> = (0..=n).map(|i| (e.truth[2*i] > 0) as u64).collect();
+                for row in db {
+                    if !row.iter().any(|&x| model[x/2] != (x & 1) as u64) { return Err("bad SAT model".into()); }
+                }
+                return Ok((Some(model), Vec::new()));
+            }
+            e.cuts.push(e.trail.len());
+            let v = order[cursor];
+            e.force(v*2 + phase[v], NONE);
+        }
+    }
+    proof.push(Vec::new());
+    replay(n, db, &proof)?;
+    Ok((None, proof))
+}
+
+pub fn command(path: &str) -> Res<i32> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let (n, db) = parse(&text)?;
+    let (model, proof) = solve(n, &db, 1000000)?;
+    let mut out = String::new();
+    if let Some(m) = model {
+        out.push_str("s SATISFIABLE\nv ");
+        for i in 1..=n {
+            write!(&mut out, "{}{} ", if m[i] == 1 { "" } else { "-" }, i).unwrap();
+        }
+        out.push_str("0\n");
+    } else {
+        out.push_str("c UNSATISFIABLE\n");
+        for row in proof {
+            for x in row {
+                write!(&mut out, "{}{} ", if x & 1 == 0 { "" } else { "-" }, x/2).unwrap();
+            }
+            out.push_str("0\n");
+        }
+    }
+    print!("{}", out);
+    Ok(0)
+}

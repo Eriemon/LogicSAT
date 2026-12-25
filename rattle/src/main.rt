@@ -1,0 +1,215 @@
+#![dialect(Rust)]
+mod logic;
+mod rtl;
+mod sat;
+mod general;
+
+use logic::{Graph, Word, read, number};
+use rtl::{Design, Frame};
+use std::{env, fs, process};
+
+type Res<T> = Result<T, String>;
+
+fn inputs(g: &mut Graph, d: &Design, reset: &str, active: bool) -> Vec<Word> {
+    let mut x = Vec::new();
+    for &(name, n) in &d.ports {
+        x.push(number((name == reset && active) as u64, n));
+    }
+    // Place narrow selectors above data. Interleave equal-weight operand bits.
+    for group in [true, false] {
+        let max = d.ports.iter().map(|p| p.1).max().unwrap_or(0);
+        for i in 0..max {
+            for (k, &(name, n)) in d.ports.iter().enumerate() {
+                if name != reset && name != d.clock && (n <= 5) == group && i < n {
+                    x[k][i] = g.port_bit(k, i);
+                }
+            }
+        }
+    }
+    x
+}
+
+fn reorder(from: &[(&str, usize)], to: &[(&str, usize)], words: &[Word]) -> Res<Vec<Word>> {
+    if from.len() != to.len() { return Err("port count mismatch".into()); }
+    let mut out = Vec::new();
+    for port in to {
+        let k = from.iter().position(|p| p == port).ok_or("port mismatch")?;
+        out.push(words[k].clone());
+    }
+    Ok(out)
+}
+
+fn pair(g: &mut Graph, a: &Design, b: &Design, x: &[Word], qa: &[Word], qb: &[Word]) -> Res<(Frame, Frame)> {
+    let y = reorder(&a.ports, &b.ports, x)?;
+    let l = a.frame(g, x, qa)?;
+    let mut r = b.frame(g, &y, qb)?;
+    r.out = reorder(&b.outputs, &a.outputs, &r.out)?;
+    Ok((l, r))
+}
+
+fn free(g: &mut Graph, widths: &[usize]) -> Vec<Word> {
+    widths.iter().map(|&n| (0..n).map(|_| g.input()).collect()).collect()
+}
+
+fn reset_state(d: &Design, reset: &str) -> Res<Vec<Word>> {
+    let mut g = Graph::new();
+    let q = free(&mut g, &d.state);
+    let x = inputs(&mut g, d, reset, true);
+    let f = d.frame(&mut g, &x, &q)?;
+    if f.next.iter().flatten().any(|&bit| bit > 1) { return Err("reset must set every register".into()); }
+    Ok(f.next)
+}
+
+fn toggle(mut words: Vec<Word>, mask: &[Word]) -> Vec<Word> {
+    for (word, flips) in words.iter_mut().zip(mask) {
+        for (bit, &f) in word.iter_mut().zip(flips) { *bit ^= f; }
+    }
+    words
+}
+
+fn mismatch(g: &mut Graph, a: &[Word], b: &[Word]) -> u32 {
+    let mut diff = 0;
+    for (x, y) in a.iter().zip(b) {
+        let d = g.diff(x, y);
+        diff = g.or(diff, d);
+    }
+    diff
+}
+
+fn binary(values: &[u64], word: &[u32]) -> String {
+    word.iter().rev().map(|&lit| if read(values, lit) & 1 != 0 { '1' } else { '0' }).collect()
+}
+
+fn run(args: &[String]) -> Res<i32> {
+    if args.len() == 2 && args[0] == "sat" {
+        return sat::command(&args[1]);
+    }
+    if args.len() < 5 || !matches!(args[0].as_str(), "equiv"|"induct") || args[3] != "--" {
+        return Err("expected equiv|induct TOP GOLD -- GATE [options]".into());
+    }
+    let induct = args[0] == "induct";
+    let mut verify = false;
+    let mut fault = false;
+    let mut reset = "";
+    let mut depth = 0;
+    let mut undef = false;
+    let mut defined = false;
+    let mut i = 5;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-verify" if !verify => verify = true,
+            "-enable_undef" if !undef => undef = true,
+            "-set-def-inputs" if !defined => defined = true,
+            "-DINJECT_FAULT=1" if !fault => fault = true,
+            "-reset" if reset.is_empty() && i + 2 < args.len() && args[i+2] == "1" => {
+                reset = &args[i+1];
+                i += 2;
+            }
+            "-seq" if !induct && depth == 0 && i + 1 < args.len() => {
+                depth = args[i+1].parse::<usize>().map_err(|_| "bad depth")?;
+                if depth == 0 || depth > 256 { return Err("depth outside 1..256".into()); }
+                i += 1;
+            }
+            _ => return Err(format!("unsupported option {}", args[i])),
+        }
+        i += 1;
+    }
+    // This subset admits only fully defined inputs and internally defined bits.
+    if undef != defined { return Err("expected -enable_undef with -set-def-inputs".into()); }
+    let gold = fs::read_to_string(&args[2]).map_err(|e| e.to_string())?;
+    let gate = fs::read_to_string(&args[4]).map_err(|e| e.to_string())?;
+    let a = Design::parse(&gold, &args[1], false)?;
+    let b = Design::parse(&gate, &args[1], fault)?;
+    let seq = !a.clock.is_empty();
+    if a.clock != b.clock || seq != (induct || depth > 0) || seq != !reset.is_empty()
+        || (seq && (reset == a.clock || !a.ports.contains(&(reset, 1)) || !b.ports.contains(&(reset, 1)))) {
+        return Err("expected matching clock and explicit active-high reset for sequential checks".into());
+    }
+    let mut g = Graph::new();
+    let mut qa = if seq { reset_state(&a, reset)? } else { Vec::new() };
+    let mut qb = if seq { reset_state(&b, reset)? } else { Vec::new() };
+    if induct {
+        if a.state != b.state { return Err("state widths differ".into()); }
+        let mask = toggle(qb, &qa);
+        let x = inputs(&mut g, &a, reset, false);
+        qa = free(&mut g, &a.state);
+        qb = toggle(qa.clone(), &mask);
+        let (l, r) = pair(&mut g, &a, &b, &x, &qa, &qb)?;
+        let out = mismatch(&mut g, &l.out, &r.out);
+        let step = mismatch(&mut g, &l.next, &toggle(r.next, &mask));
+        let bad = g.or(out, step);
+        if g.witness(bad)?.is_some() {
+            return Err("try general state relations".into());
+        }
+        println!("s INDUCTIVE");
+        return Ok(0);
+    }
+
+    let mut frames = Vec::new();
+    for frame in 1..=depth.max(1) {
+        let x = inputs(&mut g, &a, reset, false);
+        let (l, r) = pair(&mut g, &a, &b, &x, &qa, &qb)?;
+        let diff = mismatch(&mut g, &l.out, &r.out);
+        // For wide data selected by one control, prove both cofactors.
+        // A satisfiable arm still needs a concrete model of the full miter.
+        if !seq && diff != 0 && g.inputs >= 32 && x.iter().filter(|w| w.len() == 1).count() == 1 {
+            let bit = x.iter().find(|w| w.len() == 1).unwrap()[0];
+            let low = g.and(diff, bit ^ 1);
+            let high = g.and(diff, bit);
+            if g.witness(low)?.is_none() && g.witness(high)?.is_none() {
+                println!("c verified control cofactors=2\ns EQUIVALENT");
+                return Ok(0);
+            }
+        }
+        frames.push((x, l.out, r.out));
+        if let Some(mut model) = g.witness(diff)? {
+            g.minimize(diff, &mut model);
+            let vals = g.simulate(&model);
+            let mut lines = Vec::new();
+            let mut names = Vec::new();
+            if seq {
+                lines.push(format!("c clock {} posedge outputs=before_edge sampled_input={}$sample", a.clock, a.clock));
+                lines.push(format!("c reset frame=0 signal={} active=1", reset));
+                lines.push(format!("v 0 {} 1", reset));
+                lines.push(format!("v 0 {} 0->1", a.clock));
+            }
+            for (j, (input, lhs, rhs)) in frames.iter().enumerate() {
+                if seq {
+                    lines.push(format!("v {} {} 0->1", j+1, a.clock));
+                    lines.push(format!("v {} {}$sample 0", j+1, a.clock));
+                }
+                for (k, &(name, _)) in a.ports.iter().enumerate() {
+                    if name != a.clock {
+                        lines.push(format!("v {} {} {}", j+1, name, binary(&vals, &input[k])));
+                    }
+                }
+                for (k, &(name, _)) in a.outputs.iter().enumerate() {
+                    let u = binary(&vals, &lhs[k]);
+                    let v = binary(&vals, &rhs[k]);
+                    if u != v {
+                        if j+1 != frame { return Err("earlier difference during replay".into()); }
+                        names.push(name);
+                    }
+                    lines.push(format!("v {} {} gold={} gate={}", j+1, name, u, v));
+                }
+            }
+            if names.is_empty() { return Err("output replay mismatch".into()); }
+            println!("s COUNTEREXAMPLE\nc first_diff frame={} signals={}\n{}", frame, names.join(","), lines.join("\n"));
+            return Ok(verify as i32);
+        }
+        qa = l.next;
+        qb = r.next;
+    }
+    if seq { println!("s BOUNDED {}", depth); } else { println!("s EQUIVALENT"); }
+    Ok(0)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    // A declined query has produced no output and consumed no stdin.
+    // Profiling needs the general engine's complete stage counters.
+    if env::var("LOGICSAT_PROFILE").as_deref() != Ok("1") {
+        if let Ok(code) = run(&args) { process::exit(code); }
+    }
+    process::exit(general::run(args));
+}
