@@ -1,29 +1,22 @@
-# 本地与远端工作目录
+# 工作目录与发布边界
 
-本地和远端各自维护一份 Git 工作区，通过 [LogicSAT](https://github.com/Eriemon/LogicSAT) 的 `main` 分支交换已审查的改动。两端的 `origin` 均指向 `https://github.com/Eriemon/LogicSAT.git`。提交和推送在本地完成，远端按需拉取，未提交的文件不会自动同步。
+从仓库根目录执行 [Rust 构建和测试](../rust/README.md)。公开源码、自带的样例和测试构成独立的构建输入。
 
-## 文件放在哪里
+| 路径 | 用途 |
+| --- | --- |
+| `rust/Cargo.toml`、`rust/Cargo.lock`、`rust/src/` | 独立 Rust 产品，程序名为 `logicsat` |
+| `rattle/` | 独立实现的预留范围，Rust 不引用此目录 |
+| `tests/rust/` | 单元测试与命令行集成测试，Cargo 的测试目标引用这些文件 |
+| `tests/complex_rtl/` | 八组组合及时序样例，在候选端选择是否注入故障 |
+| `tests/benchmark/` | 独立清单驱动和手动批量入口，需要另行准备数据 |
+| `dataset/README.md` | 清单字段、目录结构、样本统计和验证方法 |
+| `docs/rust/`、`docs/tests/` | 对应实现和测试的设计说明 |
+| `docs/release/` | [发布流程](release/README.md)、双语说明模板和各版本说明 |
 
-| 相对路径 | 用途 | 是否随 Git 同步 |
-| --- | --- | --- |
-| `README.md`、`LICENSE`、`docs/` | 项目说明、许可证、功能规划和工作流程 | 是 |
-| `.gitattributes`、`.gitignore` | 统一文本换行，排除私有配置和生成物 | 是 |
-| `.settings/` | 本地项目绑定、远端工作区状态和连接工具的运行记录 | 否 |
-| `ref/` | 各机器上的私有 RTL 或参考输入 | 否 |
-| `results/` | 各机器生成的日志、轨迹和报告 | 否 |
-| `target/`、`bazel-*`、`dist/` | 构建和分发产物 | 否 |
+## 私有工作区
 
-目录按需创建。开发开始后，计划用 `rust/` 和 `rattle/` 分别存放两套实现，用 `tests/` 存放可公开的共用用例。
+`dataset/manifest.jsonl` 与 `dataset/files/` 只存放已获准使用的本地输入。基准标签由驱动读取，产品只接收设计、约束或证明文件。第三方资料应按其各自授权管理。
 
-## 同步一次改动
+构建缓存、服务器绑定、验证记录、历史实验笔记和分发文件分别留在 `target/`、`.settings/`、`results/`、`docs/results/` 与 `dist/` 等忽略路径。工作区同步和 Git 提交独立管理。同步时按清单选取源文件、必要测试与缺失输入，不传整个工程、Git 元数据、缓存或历史归档。
 
-1. 在本地用 `git status --short --branch` 和 `git remote -v` 核对分支与目标。逐个暂存准备公开的文件，用 `git diff --cached` 检查实际内容，特别留意私有设计、凭据和机器路径。
-2. 提交后用 `git push origin main` 发布。用 `git rev-parse HEAD` 记下完整提交号。
-3. 在远端工作目录确认当前分支为 `main`，且 `git status --porcelain` 没有输出。执行 `git fetch origin main`，再检查 `git rev-parse origin/main` 是否为上一步的提交号。
-4. 提交号相符时执行 `git merge --ff-only origin/main`。再次核对 `git rev-parse HEAD` 和工作区状态。两端提交号一致只说明受 Git 管理的内容一致，私有输入和工具版本需要单独核对。
-
-远端已有改动、提交号不符或无法快进时，先保留现场，用 `git status` 和 `git log --oneline --left-right HEAD...origin/main` 排查差异。网络中断时先确认拉取是否完成。不要用整目录覆盖来处理分歧。
-
-## 检查私有文件
-
-在任一工作区执行 `git check-ignore -v .settings/project.local.json .settings/project.remote.json ref/design.v results/trace.vcd`，可查看这些路径命中的忽略规则。用 `git ls-files -- .settings ref results` 检查是否已有跟踪项。忽略规则对已跟踪的文件无效。
+项目维护时本地负责编辑和 Git 管理，构建及测试在指定的 Linux 服务器进行。发布使用独立构建目录，记录源码版本、工具链、测试结果和每个二进制的 SHA-256。仅把经过核对的可执行文件与校验清单上传到版本对应的 GitHub Release。

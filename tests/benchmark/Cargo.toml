@@ -1,0 +1,20 @@
+[package]
+name = "logicsat-benchmark"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Eriemon/LogicSAT"
+publish = false
+default-run = "logicsat-benchmark"
+
+[[bin]]
+name = "logicsat-benchmark"
+path = "test_manifest.rs"
+
+[[bin]]
+name = "logicsat-run"
+path = "test_manual.rs"
+test = false
+
+[dependencies]
+serde_json = "=1.0.151"

@@ -6,7 +6,12 @@
 # Local inputs, generated verification results and distribution files
 /ref/
 /results/
+/docs/results/
 /dist/
+
+# Keep imported benchmarks private until their redistribution terms are checked.
+/dataset/*
+!/dataset/README.md
 
 # Cargo and Bazel build output
 target/

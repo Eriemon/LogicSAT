@@ -1,0 +1,407 @@
+//! Independent dataset driver. The checker receives RTL/CNF, never reference labels.
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("missing {key}").into())
+}
+
+fn artifact(path: &str) -> Result<()> {
+    let name = path.strip_prefix("files/").ok_or("input outside files/")?;
+    let (digest, kind) = name.split_once('.').ok_or("invalid asset")?;
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(kind, "v" | "sv" | "cnf" | "drup" | "lrat")
+        || !Path::new(path).symlink_metadata()?.file_type().is_file()
+    {
+        return Err(format!("invalid asset: {name}").into());
+    }
+    Ok(())
+}
+
+// Compare a materialized BLIF stream twice in fresh processes. In the
+// second copy invert the driver of one actual observable output.
+fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -> Result<Value> {
+    let build = Command::new(exe)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/missing")
+        .output()?;
+    if !build.status.success() {
+        return Err(format!("{id}: {}", String::from_utf8_lossy(&build.stderr)).into());
+    }
+    let mut net = String::from_utf8(build.stdout)?;
+    let top = net
+        .lines()
+        .next()
+        .and_then(|s| s.strip_prefix(".model "))
+        .ok_or("missing BLIF top")?
+        .to_string();
+    let check = |text: &str| -> Result<std::process::Output> {
+        let mut child = Command::new(exe)
+            .arg("equiv-blif")
+            .args(&args[1..])
+            .env_clear()
+            .env("PATH", "/missing")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(text.as_bytes())?;
+        Ok(child.wait_with_output()?)
+    };
+    let reply = check(&net)?;
+    let output = String::from_utf8(reply.stdout)?;
+    let observed = if !reply.status.success() {
+        "error"
+    } else if output.contains(" luts=0 ") {
+        "wiring"
+    } else if output.contains("s COMB_EQUIVALENT") {
+        "mapped_comb"
+    } else if output.contains("s EVENT_EQUIVALENT") {
+        "mapped_event"
+    } else if output.contains("s STATE_EQUIVALENT") {
+        "mapped_state"
+    } else {
+        "unknown"
+    };
+    let bytes = net.len();
+    let mut offset = 0;
+    let mut target = None;
+    for line in net.split_inclusive('\n') {
+        offset += line.len();
+        if line.starts_with(".names ") {
+            let name = line.split_whitespace().last().ok_or("missing output")?;
+            if name.starts_with("o_") {
+                target = Some(name.to_string());
+                break;
+            }
+        }
+    }
+    let port = target.ok_or("no output to perturb")?;
+    let cube = &net[offset..];
+    if cube.starts_with("1 1\n") {
+        net.replace_range(offset..offset + 1, "0");
+    } else if cube.starts_with("0 1\n") {
+        net.replace_range(offset..offset + 1, "1");
+    } else if cube.starts_with("1\n") {
+        net.replace_range(offset..offset + 2, "");
+    } else if cube.starts_with('.') {
+        net.insert_str(offset, "1\n");
+    } else {
+        return Err("unexpected output cover".into());
+    }
+    let negative = check(&net)?;
+    let rejected = negative.status.code() == Some(1)
+        && String::from_utf8(negative.stdout)?
+            .lines()
+            .any(|l| l == format!("s DIFFERENT {port}"));
+    let diagnostic = String::from_utf8_lossy(&reply.stderr);
+    Ok(
+        json!({"id":id,"task":"blif","top":top,"expected":expected,"observed":observed,
+        "matches":observed==expected && rejected,"elapsed_us":start.elapsed().as_micros(),
+        "diagnostic":diagnostic.trim(),"summary":output.lines().take(2).collect::<Vec<_>>(),
+        "bytes":bytes,"inverted_port":port,"detected":rejected}),
+    )
+}
+
+fn sample(exe: &Path, row: &Value) -> Result<Value> {
+    let id = field(row, "id")?;
+    let expected = field(row, "expect")?;
+    let task = field(row, "task")?;
+    let args: Vec<_> = row["argv"]
+        .as_array()
+        .ok_or("argv missing")?
+        .iter()
+        .map(|v| v.as_str().ok_or("non-string argument"))
+        .collect::<std::result::Result<_, _>>()?;
+    if args.first() != Some(&if task == "ip_boundary" { "read" } else { task })
+        || !matches!(
+            task,
+            "read" | "ip_boundary" | "equiv" | "induct" | "prove" | "sat" | "blif"
+        )
+    {
+        return Err("bad task".into());
+    }
+    for &a in &args {
+        if let Some(header) = a.strip_prefix("-I=") {
+            artifact(header.split_once('=').ok_or("invalid header")?.1)?;
+        } else if a.contains('/') {
+            artifact(a)?;
+        } else if a.starts_with('-')
+            && !matches!(
+                a,
+                "--" | "-set"
+                    | "-set-at"
+                    | "-set-init-zero"
+                    | "-enable_undef"
+                    | "-set-def-inputs"
+                    | "-seq"
+                    | "-reset"
+                    | "-ip-boundary"
+                    | "-expose-wire"
+                    | "-Dverilator=1"
+            )
+        {
+            return Err(format!("unapproved option in {id}").into());
+        } else if a.contains(['\\', ':']) || a == ".." {
+            return Err("invalid argument".into());
+        }
+    }
+    let start = Instant::now();
+    if task == "blif" {
+        return mapped(exe, &args, id, expected, start);
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
+        .env_clear()
+        .env("PATH", "/missing")
+        .stdin(Stdio::null());
+    if task != "sat" {
+        cmd.args(["-timeout", "60"]);
+    }
+    let r = cmd.output()?;
+    let out = String::from_utf8(r.stdout)?;
+    let diag = String::from_utf8_lossy(&r.stderr);
+    let mut observed = if !r.status.success() {
+        "error"
+    } else if out.starts_with("READ ") {
+        "read"
+    } else if out.starts_with("IP_BOUNDARY ") {
+        "ip_boundary"
+    } else if out.starts_with("s EVENT_INDUCTIVE") {
+        "event_inductive"
+    } else if out.starts_with("s INDUCTIVE") || out.lines().any(|s| s == "s EQUIVALENT") {
+        "equivalent"
+    } else if out.starts_with("s COUNTEREXAMPLE") {
+        "counterexample"
+    } else if out.starts_with("c PROVED boundary") {
+        "boundary"
+    } else if out.starts_with("c UNSATISFIABLE") {
+        "unsat"
+    } else {
+        "unknown"
+    };
+    if matches!(observed, "boundary" | "unsat") {
+        let verifier = if observed == "boundary" {
+            "check"
+        } else {
+            "drup"
+        };
+        let mut check = Command::new(exe)
+            .env_clear()
+            .env("PATH", "/missing")
+            .arg(verifier)
+            .args(&args[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        check.stdin.take().unwrap().write_all(out.as_bytes())?;
+        let verified = check.wait_with_output()?;
+        if !verified.status.success() || verified.stdout != b"VERIFIED RUP\n" {
+            observed = "rejected_proof";
+        }
+    }
+    Ok(
+        json!({"id":id,"task":task,"expected":expected,"observed":observed,
+        "matches":observed==expected,"elapsed_us":start.elapsed().as_micros(),
+        "diagnostic":diag.trim(),"summary":out.lines().take(2).collect::<Vec<_>>()}),
+    )
+}
+
+fn record(exe: &Path, row: &Value) -> Result<Value> {
+    let mut result = sample(exe, row)?;
+    if let Some(secondary) = row.get("mapping") {
+        if field(secondary, "task")? != "blif" || field(secondary, "id")? != field(row, "id")? {
+            return Err("invalid secondary mapping".into());
+        }
+        let check = sample(exe, secondary)?;
+        if check["matches"] != true {
+            result["matches"] = json!(false);
+        }
+        result["mapping"] = check;
+    }
+    Ok(result)
+}
+
+// No reference labels exist for these sources. Keep map consistency and
+// inversion sensitivity independent of the labeled score.
+fn source_record(exe: &Path, row: &Value) -> Value {
+    let start = Instant::now();
+    let id = row["id"].as_str().unwrap();
+    let file = row["file"].as_str().unwrap();
+    // The driver validates every entry before spawning any worker.
+    // A source and its original supporting modules stay in the same
+    // order for mapping, proof replay and the injected mutation.
+    let mut args = vec!["blif", "-hierarchy-top", file];
+    if let Some(support) = row["support"].as_array() {
+        args.extend(support.iter().map(|p| p.as_str().unwrap()));
+    }
+    let mut out = match mapped(exe, &args, id, "", start) {
+        Ok(mut v) => {
+            v.as_object_mut().unwrap().remove("matches");
+            v["verified"] = json!(
+                v["detected"] == true
+                    && matches!(
+                        v["observed"].as_str(),
+                        Some("mapped_comb" | "mapped_state" | "mapped_event" | "wiring")
+                    )
+            );
+            v
+        }
+        Err(e) => {
+            json!({"id":id,"verified":false,"observed":"unresolved","diagnostic":e.to_string(),"elapsed_us":start.elapsed().as_micros()})
+        }
+    };
+    out["file"] = json!(file);
+    if args.len() > 3 {
+        out["support"] = json!(&args[3..]);
+    }
+    out["task"] = json!("source");
+    out["expected"] = Value::Null;
+    out
+}
+
+fn run() -> Result<bool> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()?;
+    let exe = root.join("rust/target/release/logicsat").canonicalize()?;
+    std::env::set_current_dir(root.join("dataset"))?;
+    let mut args = std::env::args().skip(1);
+    let mut jobs = 1usize;
+    let mut comb = false;
+    let mut sources = false;
+    let mut filter = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--comb" => comb = true,
+            "--sources" => sources = true,
+            "--jobs" => jobs = args.next().ok_or("missing job count")?.parse()?,
+            s if !s.starts_with('-') && filter.is_none() => filter = Some(arg),
+            _ => {
+                return Err(
+                    "usage: logicsat-benchmark [--comb|--sources] [--jobs N] [ID_PREFIX]".into(),
+                )
+            }
+        }
+    }
+    if sources && comb {
+        return Err("choose one benchmark population".into());
+    }
+    if !(1..=64).contains(&jobs) {
+        return Err("jobs outside 1..64".into());
+    }
+    let mut selected = vec![];
+    let mut counts = [0usize; 3];
+    let mut keys = BTreeSet::new();
+    for line in BufReader::new(File::open("manifest.jsonl")?).lines() {
+        let row: Value = serde_json::from_str(&line?)?;
+        let id = field(&row, "id")?;
+        if !keys.insert(id.to_string()) {
+            return Err(format!("duplicate id {id}").into());
+        }
+        if field(&row, "task")? == "source" {
+            let primary = field(&row, "file")?;
+            artifact(primary)?;
+            if let Some(files) = row.get("support") {
+                let mut seen = BTreeSet::from([primary]);
+                for path in files.as_array().ok_or("support must be an array")? {
+                    let name = path.as_str().ok_or("non-string support file")?;
+                    if !seen.insert(name) || !name.ends_with(".sv") && !name.ends_with(".v") {
+                        return Err(format!("invalid or duplicate RTL dependency for {id}").into());
+                    }
+                    artifact(name)?;
+                }
+            }
+            if !row["expect"].is_null() || !row["argv"].as_array().is_some_and(Vec::is_empty) {
+                return Err("labeled source-only case".into());
+            }
+            counts[2] += 1;
+            if !sources {
+                continue;
+            }
+        } else if sources {
+            continue;
+        }
+        if filter
+            .as_deref()
+            .is_some_and(|pattern| !id.starts_with(pattern))
+        {
+            continue;
+        }
+        if !comb || (row["task"] == "equiv" && row["origin"]["kind"] == "comb") {
+            selected.push(row);
+        }
+    }
+    // Each process gets exactly one task. Keep the receipt order stable
+    // even if one long-running query finishes after dozens of shorter ones.
+    let cursor = AtomicUsize::new(0);
+    let results: Vec<_> = (0..selected.len())
+        .map(|_| std::sync::OnceLock::new())
+        .collect();
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.min(selected.len()) {
+            scope.spawn(|| loop {
+                let i = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(row) = selected.get(i) else {
+                    break;
+                };
+                let result = if sources {
+                    Ok(source_record(&exe, row))
+                } else {
+                    record(&exe, row).map_err(|e| format!("{}: {e}", row["id"]))
+                };
+                results[i].set(result).unwrap();
+            });
+        }
+    });
+    for slot in results {
+        let result = slot.into_inner().ok_or("missing worker result")??;
+        if result[if sources { "verified" } else { "matches" }] == true {
+            counts[0] += 1;
+        } else {
+            counts[1] += 1;
+        }
+        println!("{result}");
+    }
+    if sources {
+        eprintln!(
+            "> INFO: [benchmark] mapped_and_checked={} unresolved={} attempted={}",
+            counts[0],
+            counts[1],
+            counts[0] + counts[1]
+        );
+    } else {
+        eprintln!(
+            "> INFO: [benchmark] matched={} mismatched={} source_only={}",
+            counts[0], counts[1], counts[2]
+        );
+    }
+    if counts[0] + counts[1] == 0 {
+        return Err("no runnable records selected".into());
+    }
+    Ok(counts[1] == 0)
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("> ERR: [benchmark] {e}");
+            ExitCode::from(2)
+        }
+    }
+}

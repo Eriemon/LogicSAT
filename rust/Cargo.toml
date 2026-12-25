@@ -1,0 +1,22 @@
+[package]
+name = "logicsat"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Eriemon/LogicSAT"
+publish = false
+autobins = false
+
+[dependencies]
+serde_json = "=1.0.151"
+regex = "1"
+fst-reader = "=0.17.1"
+wavefst = { version = "=0.4.0", default-features = false, features = ["writer", "lz4"] }
+
+[[bin]]
+name = "logicsat"
+path = "src/main.rs"
+
+[[test]]
+name = "rtl_contract"
+path = "../tests/rust/test_equivalence.rs"
