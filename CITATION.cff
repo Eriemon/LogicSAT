@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use LogicSAT, please cite this software and specify the version."
+type: software
+title: "LogicSAT"
+authors:
+  - name: "LogicSAT contributors"
+repository-code: "https://github.com/Eriemon/LogicSAT"
+url: "https://github.com/Eriemon/LogicSAT"
+version: "1.0.0"
+license: Apache-2.0
+keywords:
+  - RTL
+  - equivalence checking
+  - SAT
+  - formal verification

@@ -1,6 +1,6 @@
 # LogicSAT documentation · 文档索引
 
-[English](../README.md) · [简体中文](../README-CN.md) · [CLI](../rust/README.md)
+[English](../README-EN.md) · [简体中文](../README.md) · [CLI](../rust/README.md)
 
 | 主题 | 入口 |
 | --- | --- |

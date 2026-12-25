@@ -1,6 +1,20 @@
-# LogicSAT {{TAG}} · {{EN_HEADLINE}} / {{ZH_HEADLINE}}
+[简体中文](#简体中文) · [English](#english) · [示例 / Examples](https://github.com/Eriemon/LogicSAT/tree/{{TAG}}/tests/complex_rtl)
 
-[English](#english) · [简体中文](#简体中文)
+## 简体中文
+
+{{ONE_SENTENCE_USER_OUTCOME_ZH}}
+
+### 主要变化
+- {{CHANGE_ZH}}
+- {{COMPATIBILITY_OR_UPGRADE_ZH}}
+
+### 下载与校验
+Linux x86-64 可选 [musl 静态版](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/logicsat-linux-x86_64-musl)或 [glibc 静态版](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/logicsat-linux-x86_64-gnu)。[Windows x64](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/logicsat-windows-x86_64.exe) {{WINDOWS_VALIDATION_ZH}}。
+
+请用同一版本的 [SHA256SUMS](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/SHA256SUMS) 核对文件。Linux 下载后加上可执行权限。`--version` 应显示 `LogicSAT {{VERSION}} native Rust`。
+
+### 验证与限制
+{{TEST_COUNTS_PLATFORMS_AND_LIMITS_ZH}}
 
 ## English
 
@@ -21,22 +35,6 @@ Compare the SHA-256 digest of the downloaded file with [SHA256SUMS](https://gith
 
 ### Verification and limitations
 {{TEST_COUNTS_PLATFORMS_AND_LIMITS_EN}}
-
-## 简体中文
-
-{{ONE_SENTENCE_USER_OUTCOME_ZH}}
-
-### 主要变化
-- {{CHANGE_ZH}}
-- {{COMPATIBILITY_OR_UPGRADE_ZH}}
-
-### 下载与校验
-Linux x86-64 可选 [musl 静态版](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/logicsat-linux-x86_64-musl)或 [glibc 静态版](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/logicsat-linux-x86_64-gnu)。[Windows x64](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/logicsat-windows-x86_64.exe) {{WINDOWS_VALIDATION_ZH}}。
-
-请用同一版本的 [SHA256SUMS](https://github.com/Eriemon/LogicSAT/releases/download/{{TAG}}/SHA256SUMS) 核对文件。Linux 下载后加上可执行权限。`--version` 应显示 `LogicSAT {{VERSION}} native Rust`。
-
-### 验证与限制
-{{TEST_COUNTS_PLATFORMS_AND_LIMITS_ZH}}
 
 ## Quick check / 快速检查
 

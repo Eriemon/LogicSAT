@@ -8,10 +8,10 @@ Each stable release binds one version, one reviewed commit and one set of verifi
 
 ## 1. Prepare / 确定版本与范围
 
-- Update the two Cargo packages and their lockfiles. Keep unrelated dependency upgrades separate. Copy [template.md](template.md) to `docs/release/vX.Y.Z.md`. Fill in both languages and remove every placeholder. Use the same supported targets, limits, tests and breaking changes in each language.
-- 更新 `rust/Cargo.toml` 和 `tests/benchmark/Cargo.toml` 的版本，分别检查同目录的 `Cargo.lock`。复制发布模板后，按本次真实结果填写中英文变化、兼容性、验证范围和限制。更新两个首页上的版本相关信息和失效链接。
-- Check identity, remote, default branch and existing names first. A name collision requires an explicit recovery decision. Confirm the repository, ref names, asset list and public release before publishing.
-- 先确认登录账号、远端仓库和主分支基线。版本分支、标签或 Release 已存在时检查其状态。禁止直接覆盖。仓库以外部人员可见的内容为准审核，尤其检查本机路径、密钥、第三方数据和原始日志。
+- Update the two Cargo packages and their lockfiles. Keep unrelated dependency upgrades separate. Copy [template.md](template.md) to `docs/release/vX.Y.Z.md`. Set `{{VERSION}}` to the numeric version, `{{TAG}}` to the same version prefixed with `v`, and fill in the release-specific text. Remove every placeholder. Use the same supported targets, limits, tests and breaking changes in each language.
+- 更新 `rust/Cargo.toml` 和 `tests/benchmark/Cargo.toml` 的版本，分别检查同目录的 `Cargo.lock`。复制发布模板后，按本次真实结果填写中英文变化、兼容性、验证范围和限制。更新中文 `README.md`、英文 `README-EN.md` 和 `CITATION.cff` 中的版本、链接及引用信息。两种语言使用同一份英文图表，新宣传片须单独审片，批准公开链接后再更新 README 预留位置。宣传片、配音、字幕和工程文件均不作为 Release 附件。
+- Check identity, remote, default branch and existing names first. A name collision requires an explicit recovery decision. Have the owner review the exact bilingual copy and the four named assets. Keep the promotional video private until separately reviewed. Never attach it to a Release.
+- 先确认登录账号、远端仓库和主分支基线。版本分支、标签或 Release 已存在时检查其状态。禁止直接覆盖。发布前须由维护者审核双语正文、附件清单及目标提交。仓库以外部人员可见的内容为准审核，尤其检查本机路径、密钥、第三方数据和原始日志。
 
 Use Bash from the repository root. Set the version and a private artifact directory for the current run. / 以下命令从仓库根目录运行，每次先确定版本与私有产物目录。
 
@@ -85,7 +85,7 @@ git diff --cached --check
 
 ## 4. Commit and publish / 提交与发布
 
-Stage reviewed paths explicitly. Exclude private datasets, machine settings, historical experiment notes, logs and build outputs. Use a fresh branch and an annotated version tag. Review the dry run before the real push. The example assumes `main` is checked out and the release version is unused.
+Stage reviewed paths explicitly. Exclude private datasets, machine settings, historical experiment notes, logs and build outputs. Use a fresh branch and an annotated version tag. Review the dry run before the real push. Use the approved title. The example assumes `main` is checked out and the release version is unused.
 
 显式选择已审核的文件，确认暂存内容后提交。以下示例假定当前处于 `main`，且新版本分支与标签均不存在。若源码分支已独立发布，先比对远端提交，只补推已确认缺少的标签。推送前检查远端是否更新，不强推。
 
@@ -104,7 +104,7 @@ git ls-remote origin refs/heads/main "refs/heads/$branch" "refs/tags/$tag^{}"
 Create a draft with the bilingual notes. Attach only the three executables and the checksum file. Check the draft before making it public. / 先建草稿，使用仓库中的双语原文，核对标题、文件名、大小、摘要和目标提交。明确选择附件，不上传目录或压缩包。
 
 ```bash
-title="LogicSAT $tag · RTL equivalence checking / RTL 逻辑等价性验证"
+title="LogicSAT $tag · RTL 等价性验证 / RTL Equivalence Checking"
 gh release create "$tag" --repo "$repo" --verify-tag --target "$commit" \
   --title "$title" --notes-file "$notes" --draft
 gh release upload "$tag" --repo "$repo" \

@@ -1,6 +1,6 @@
 # LogicSAT 命令行手册
 
-[English quick start](../README.md) · [中文快速入门](../README-CN.md) · [验证语义](../docs/roadmap.md) · [命令与语法覆盖](../docs/compatibility.md)
+[English quick start](../README-EN.md) · [中文快速入门](../README.md) · [验证语义](../docs/roadmap.md) · [命令与语法覆盖](../docs/compatibility.md)
 
 ## 构建与运行
 
