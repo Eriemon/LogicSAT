@@ -132,11 +132,13 @@ def verify(units):
         checks = lint[row["id"]]
         if checks["file"] != row["file"] or checks["support"] != row.get("support", []):
             raise ValueError("stale independent checks")
+        feedback = checks["verilator"]["warnings"].get("UNOPTFLAT", 0)
         independent_ok = (checks["iverilog"]["rc"] == checks["verilator"]["rc"] == 0
+                          and feedback == 0
                           and checks.get("slang", checks["yosys"])["rc"] == 0)
         if not (independent_ok and r["verified"] and r["detected"] and r["inverted_port"]):
             failures += 1
-            print("> ERR: [repair]", row["origin"]["tag"], r["diagnostic"])
+            print("> ERR: [repair]", row["origin"]["tag"], f"UNOPTFLAT={feedback}", r["diagnostic"])
     print(f"> INFO: [repair] passed {len(units) - failures}/{len(units)}")
     return failures != 0
 

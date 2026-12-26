@@ -1,4 +1,5 @@
 """Cross-check every unresolved source without rewriting the input or its dependencies."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -24,7 +25,12 @@ def check(command, work):
     hits = [line.replace(str(work) + "/", "")[:400] for line in lines
             if re.search("error|conflict|undriven|unoptflat|multiple|multidriven|warning-latch|logic loop|syntax|cannot|invalid|not found", line, re.I)]
     rc = "timeout" if p.returncode in (124, 137, -9) else p.returncode
-    return {"rc": rc, "messages": (hits or lines)[:12]}
+    result = {"rc": rc, "messages": (hits or lines)[:12]}
+    if command[0] == "verilator":
+        # Count before truncating the human-readable excerpt.
+        result["warnings"] = dict(Counter(
+            match[1] for line in lines if (match := re.match(r"%Warning-([A-Z0-9_]+):", line))))
+    return result
 
 
 def audit(row, yosys):

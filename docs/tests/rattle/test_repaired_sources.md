@@ -33,4 +33,4 @@ python3 -B tests/rattle/test_repair_behavior.py
 
 `independent` 在六个线程中复用[原工具检查](test_source_audit.md)的临时目录、进程组超时和错误筛选。Icarus 以 SystemVerilog 2012 展开，Verilator 使用非致命警告，Yosys 执行层次解析、过程转换、清理和 check -assert。U100、U105 使用未打包数组端口，额外以 Slang 读取相同源码再执行相同结构检查，两个前端结果一并留存。Verilator 返回零时仍要查看诊断。
 
-`verify` 逐项对照映射记录、独立检查与本轮清单的 ID、主文件和依赖，检查空标签以及正向回读和可见输出反相检测标志。缺失记录、错配、重复、未通过或未反相都导致失败。测试台另见[定向行为检查](test_repair_behavior.md)。原件批次单独用原驱动运行，保留未解决状态，不能把两份清单串接计算通过率。
+`verify` 逐项对照映射记录、独立检查与本轮清单的 ID、主文件和依赖，检查空标签以及正向回读和可见输出反相检测标志。缺失记录、错配、重复、未通过或未反相都导致失败。读取完整 Verilator 分类计数中的 UNOPTFLAT。出现该警告时即使工具退出码为零也不通过，缺失 warnings 字段时拒用旧报告。其他诊断保留原始分类并单独统计。测试台另见[定向行为检查](test_repair_behavior.md)。原件批次单独用原驱动运行，保留未解决状态，不能把两份清单串接计算通过率。

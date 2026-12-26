@@ -465,14 +465,18 @@ MSHR = """
     reg reset, allocate_valid;
     reg [9:0] allocate_addr;
     wire allocate_ready, allocate_pending;
-    wire [4:0] allocate_id;
+    wire [4:0] allocate_id, allocate_previd;
+    reg finalize_valid;
+    reg [4:0] finalize_id;
     cache_mshr dut(.clk(clk), .reset(reset), .allocate_valid(allocate_valid),
         .allocate_ready(allocate_ready), .allocate_addr(allocate_addr), .allocate_rw(1'b0),
         .allocate_data('0), .allocate_id(allocate_id), .allocate_pending(allocate_pending),
-        .finalize_valid(1'b0), .finalize_id(5'd0));
+        .allocate_previd(allocate_previd), .finalize_valid(finalize_valid), .finalize_id(finalize_id));
     initial begin
         reset = 1;
         allocate_valid = 0;
+        finalize_valid = 0;
+        finalize_id = 0;
         tick;
         reset = 0;
         tick;
@@ -483,6 +487,23 @@ MSHR = """
             tick;
             check(allocate_id == i && !allocate_pending);
         end
+        check(!allocate_ready);
+        allocate_valid = 0;
+        // Free two entries in reverse order, then chain both behind the same line.
+        finalize_valid = 1;
+        finalize_id = 29;
+        tick;
+        finalize_id = 6;
+        tick;
+        finalize_valid = 0;
+        repeat (2) tick;
+        allocate_addr = 19;
+        allocate_valid = 1;
+        check(allocate_ready);
+        tick;
+        check(allocate_pending && allocate_id == 6 && allocate_previd == 19);
+        tick;
+        check(allocate_pending && allocate_id == 29 && allocate_previd == 6);
         check(!allocate_ready);
     end
 """
@@ -498,10 +519,55 @@ AXI = """
     reg [7:0] axi_awlen_i, axi_arlen_i;
     reg axi_wlast_i;
     integer count;
-    axi_alu dut(.axi_clk_in(clk), .fast_clk_in(clk), .axi_awaddr_i(32'd0),
-        .axi_awsize_i(3'd2), .axi_awburst_i(2'd1), .axi_wstrb_i(4'hf), .axi_araddr_i(32'd0),
+    reg fast;
+    reg [31:0] address;
+    // Exercise arithmetic on the selected clock, independently of RAM contents.
+    reg [1:0] opcode;
+    reg [31:0] divisor;
+    wire [63:0] computed;
+    dsp_block probe(dut.clk, reset_in, 32'hffffffff, divisor, 32'd3, opcode, 1'b1, computed);
+    axi_alu dut(.axi_clk_in(clk), .fast_clk_in(fast), .axi_awaddr_i(address),
+        .axi_awsize_i(3'd2), .axi_awburst_i(2'd1), .axi_wstrb_i(4'hf), .axi_araddr_i(address),
         .axi_arsize_i(3'd2), .axi_arburst_i(2'd1), .*);
+    // Exercise the selected clock with unequal periods, including overlapping high phases.
+    task probe_clock(input fast_selected);
+        integer cycle;
+        begin
+            opcode = 0;
+            divisor = 2;
+            for (cycle = 0; cycle < 48; cycle = cycle+1) begin
+                clk = cycle%6 >= 3;
+                fast = cycle%4 >= 2;
+                #1;
+                check(!(dut.u_clock_control.axi_en && dut.u_clock_control.fast_en));
+                if (cycle >= 24) check(dut.clk == (fast_selected ? fast : clk));
+            end
+            clk = 0;
+            fast = 0;
+            #1;
+            check(computed == 64'h300000003);
+            for (cycle = 1; cycle <= 4; cycle = cycle+1) begin
+                opcode = cycle < 4 ? cycle : 3;
+                if (cycle == 4) divisor = 0;
+                #1;
+                clk = !fast_selected;
+                fast = fast_selected;
+                #1;
+                case (cycle)
+                    1: check(computed == 64'h1fffffffe);
+                    2: check(computed == 64'h3fffffff);
+                    3: check(computed == 64'h7fffffff);
+                    4: check(computed == 64'hdeaddead);
+                endcase
+                fast = 0;
+                clk = 0;
+                #1;
+            end
+        end
+    endtask
     initial begin
+        fast = 0;
+        address = 0;
         reset_in = 1;
         axi_awvalid_i = 0;
         axi_wvalid_i = 0;
@@ -511,41 +577,44 @@ AXI = """
         tick;
         reset_in = 0;
         tick;
-        for (i = 0; i < 2; i = i+1) begin
-            axi_awlen_i = i;
-            axi_arlen_i = i;
+        probe_clock(0);
+        for (i = 0; i < 4; i = i+1) begin
+            address = i < 2 ? 0 : 16;
+            axi_awlen_i = i == 1;
+            axi_arlen_i = i == 1;
             axi_awvalid_i = 1;
             axi_wvalid_i = 1;
             count = 0;
             for (j = 0; j < 20 && (axi_awvalid_i || axi_wvalid_i); j = j+1) begin
-                axi_wlast_i = count == i;
-                axi_wdata_i = 32'ha1230bcd + i + count;
+                axi_wlast_i = count == axi_awlen_i;
+                axi_wdata_i = i < 2 ? 32'ha1230bcd + i + count : (i == 2);
                 #1;
                 if (axi_awvalid_i && axi_awready_o) axi_awvalid_i <= 0;
                 if (axi_wvalid_i && axi_wready_o) begin
                     count = count+1;
-                    if (count > i) axi_wvalid_i <= 0;
+                    if (count > axi_awlen_i) axi_wvalid_i <= 0;
                 end
                 clk = 1;
                 #1 clk = 0;
                 #1;
             end
-            check(count == i+1 && !axi_awvalid_i);
+            check(count == axi_awlen_i+1 && !axi_awvalid_i);
             repeat (2) tick;
             check(axi_bvalid_o && axi_bresp_o == 0);
             axi_bready_i = 1;
             tick;
             axi_bready_i = 0;
+            if (i >= 2) probe_clock(i == 2);
             axi_arvalid_i = 1;
             for (j = 0; j < 16 && axi_arready_o !== 1; j = j+1) tick;
             check(axi_arready_o);
             tick;
             axi_arvalid_i = 0;
-            for (count = 0; count <= i; count = count+1) begin
+            for (count = 0; count <= axi_arlen_i; count = count+1) begin
                 for (j = 0; j < 16 && axi_rvalid_o !== 1; j = j+1) tick;
                 repeat (2) begin
-                    check(axi_rvalid_o && axi_rresp_o == 0 && axi_rlast_o == (count == i));
-                    check(axi_rdata_o == 32'ha1230bcd + i + count);
+                    check(axi_rvalid_o && axi_rresp_o == 0 && axi_rlast_o == (count == axi_arlen_i));
+                    check(axi_rdata_o == (i < 2 ? 32'ha1230bcd + i + count : (i == 2)));
                     tick;
                 end
                 axi_rready_i = 1;
@@ -1025,6 +1094,208 @@ BRIDGE = """
 """
 
 
+# End-to-end tests drive public ports. The original component benches still run separately.
+LEARN = """
+    reg rst, start;
+    reg [1:0] gate_select;
+    wire signed [3:0] w1, w2, bias;
+    wire [3:0] present_state, next_state;
+    integer x, y, t, total_a, total_b, total_bias, sample;
+    hebbian_rule dut(.a(4'sd1), .b(-4'sd1), .*);
+    initial begin
+        rst = 0;
+        start = 0;
+        tick;
+        rst = 1;
+        for (i = 0; i < 4; i = i+1) begin
+            gate_select = i;
+            start = 1;
+            tick;
+            start = 0;
+            total_a = 0;
+            total_b = 0;
+            total_bias = 0;
+            for (sample = 0; sample < 4; sample = sample+1) begin
+                x = sample < 2 ? 1 : -1;
+                y = sample%2 == 0 ? 1 : -1;
+                t = ((i[0] ? (x>0 || y>0) : (x>0 && y>0)) ^ i[1]) ? 1 : -1;
+                for (j = 1; j <= 9; j = j+1) begin
+                    check(present_state == j);
+                    tick;
+                    if (j == 8) begin
+                        total_a = total_a + x*t;
+                        total_b = total_b + y*t;
+                        total_bias = total_bias + t;
+                    end
+                    check(w1 == total_a && w2 == total_b && bias == total_bias);
+                end
+            end
+            check(present_state == 10 && next_state == 0);
+            tick;
+            check(present_state == 0);
+        end
+    end
+"""
+TRAIN = """
+    reg rst_n, learning_rate;
+    reg signed [3:0] x1, x2;
+    reg [1:0] gate_select;
+    wire signed [3:0] percep_w1, percep_w2, percep_bias, y_in, y;
+    wire signed [3:0] prev_percep_wt_1, prev_percep_wt_2, prev_percep_bias;
+    wire [3:0] present_addr;
+    wire [2:0] input_index;
+    wire stop;
+    integer a, b, label, sample;
+    perceptron_gates dut(.threshold(4'sd0), .*);
+    initial for (i = 0; i <= 4; i = i+1) begin
+        gate_select = i;
+        learning_rate = i != 4;
+        rst_n = 0;
+        tick;
+        rst_n = 1;
+        for (sample = 0; sample < (learning_rate ? 4 : 1); sample = sample+1) begin
+            a = sample < 2 ? 1 : -1;
+            b = sample%2 == 0 ? 1 : -1;
+            x1 = a;
+            x2 = b;
+            label = (i == 1 || i == 2 ? sample != 3 : sample == 0) ? 1 : -1;
+            if (!learning_rate) label = 0;
+            for (j = 0; j < 6; j = j+1) begin
+                check(present_addr == j && input_index == sample);
+                tick;
+                if (j == 1) check(y == 0 && y_in == 0);
+                if (j == 3) check(percep_w1 == a*label && percep_w2 == b*label && percep_bias == label);
+                if (j == 4) begin
+                    check(stop == !learning_rate);
+                    check(prev_percep_wt_1 == a*label && prev_percep_wt_2 == b*label && prev_percep_bias == label);
+                end
+            end
+            check(input_index == (learning_rate ? (sample+1)%4 : 0));
+        end
+    end
+"""
+UART = """
+    reg reset_neg, tx_datain_ready, Present_Processing_Completed;
+    reg [7:0] tx_datain;
+    wire tx_transmitter, tx_transmitter_valid;
+    reg [9:0] frame;
+    integer slot;
+    copilot_rs_232 #(.CLOCK_FREQ(1600), .BAUD_RATE(100)) dut(.clock(clk), .*);
+    initial begin
+        reset_neg = 0;
+        tx_datain_ready = 0;
+        Present_Processing_Completed = 0;
+        tick;
+        check(tx_transmitter && !tx_transmitter_valid);
+        reset_neg = 1;
+        for (i = 0; i < 256; i = i+1) begin
+            tx_datain = i;
+            frame = {1'b1,tx_datain,1'b0};
+            tx_datain_ready = 1;
+            tick;
+            tx_datain_ready = 0;
+            tx_datain = ~tx_datain;
+            for (slot = 0; slot < 10; slot = slot+1) begin
+                for (j = 0; j < 16; j = j+1) begin
+                    tick;
+                    check(tx_transmitter_valid && tx_transmitter == frame[slot]);
+                end
+            end
+            tick;
+            check(tx_transmitter && !tx_transmitter_valid);
+        end
+        tx_datain_ready = 1;
+        repeat (25) tick;
+        reset_neg = 0;
+        #1;
+        check(tx_transmitter && !tx_transmitter_valid);
+    end
+"""
+CACHE = """
+    reg rst, io_mem_ready;
+    reg [17:0] l1b_addr;
+    wire io_mem_valid, l1b_wait;
+    wire [16:0] io_mem_addr;
+    wire [31:0] l1b_data;
+    wire ram256_t0_we, ram256_t1_we, ram512_d0_we, ram512_d1_we;
+    wire [7:0] ram256_t0_addr, ram256_t1_addr;
+    wire [8:0] ram512_d0_addr, ram512_d1_addr;
+    reg [7:0] t0 [0:255], t1 [0:255];
+    reg [15:0] d0 [0:511], d1 [0:511];
+    wire [7:0] ram256_t0_data = t0[ram256_t0_addr];
+    wire [7:0] ram256_t1_data = t1[ram256_t1_addr];
+    wire [15:0] ram512_d0_data = d0[ram512_d0_addr];
+    wire [15:0] ram512_d1_data = d1[ram512_d1_addr];
+    instruction_cache_controller dut(.*);
+
+    function [15:0] memory(input [16:0] addr);
+        memory = addr[15:0] ^ (addr[16] ? 16'h8eca : 16'h5173);
+    endfunction
+    always @(posedge clk) begin
+        if (ram256_t0_we) t0[ram256_t0_addr] <= io_mem_addr[16:9];
+        if (ram256_t1_we) t1[ram256_t1_addr] <= io_mem_addr[16:9];
+        if (ram512_d0_we) d0[ram512_d0_addr] <= memory(io_mem_addr);
+        if (ram512_d1_we) d1[ram512_d1_addr] <= memory(io_mem_addr);
+    end
+    task fetch(input [16:0] addr, input miss);
+        integer phase;
+        reg [16:0] wanted;
+        reg [15:0] first, second;
+        begin
+            l1b_addr = addr;
+            #1;
+            if (miss) begin
+                check(l1b_wait);
+                for (phase = 0; phase < 2; phase = phase+1) begin
+                    wanted = phase ? (addr | 1) : (addr + addr[0]);
+                    for (j = 0; j < 4 && io_mem_valid !== 1; j = j+1) tick;
+                    repeat (2) begin
+                        check(io_mem_valid && l1b_wait && io_mem_addr == wanted);
+                        check({ram256_t1_we,ram256_t0_we,ram512_d1_we,ram512_d0_we} == 0);
+                        tick;
+                    end
+                    io_mem_ready = 1;
+                    #1;
+                    check(io_mem_valid && io_mem_addr == wanted);
+                    check({ram256_t1_we,ram256_t0_we,ram512_d1_we,ram512_d0_we} == (phase ? 10 : 5));
+                    check((phase ? ram256_t1_addr : ram256_t0_addr) == wanted[8:1]);
+                    check((phase ? ram512_d1_addr : ram512_d0_addr) == wanted[9:1]);
+                    tick;
+                    io_mem_ready = 0;
+                    #1;
+                end
+            end
+            for (j = 0; j < 4 && l1b_wait !== 0; j = j+1) begin
+                check(!io_mem_valid);
+                tick;
+            end
+            first = memory(addr);
+            second = memory(addr+1);
+            check(!l1b_wait && !io_mem_valid && l1b_data == ORDER);
+            tick;
+            check(!l1b_wait && !io_mem_valid && l1b_data == ORDER);
+        end
+    endtask
+    initial begin
+        rst = 1;
+        l1b_addr = 0;
+        io_mem_ready = 0;
+        tick;
+        rst = 0;
+        fetch(17'h256a,1);
+        fetch(17'h256a,0);
+        fetch(17'h1256a,1);
+        fetch(17'h256a,1);
+        fetch(17'h03ff,1);
+        fetch(17'h03ff,0);
+        rst = 1;
+        tick;
+        rst = 0;
+        fetch(17'h03ff,1);
+    end
+"""
+
+
 def benches():
     tests = {47: FIFO, 58: CLOCKS, 72: GF, 128: BOOTH, 152: BIST, 164: SKID}
     tests.update({17: AXI, 18: AXI, 19: AXI, 21: AXI, 22: AXI, 35: PLRU, 36: PLRU,
@@ -1081,11 +1352,18 @@ def benches():
 
 
 BENCHES = benches()
+COMPONENTS = {n: BENCHES[n] for n in (89, *range(91, 99), 133, *range(155, 162))}
+BENCHES.update({89: LEARN, 133: TRAIN})
+for n in range(91, 99):
+    # Preserve the half-word order specified by each candidate.
+    order = "{second,first}" if n in (91, 93, 94, 96) else "{first,second}"
+    BENCHES[n] = CACHE.replace("ORDER", order)
+BENCHES.update(dict.fromkeys(range(155, 162), UART))
 
 
-def simulate(unit):
+def simulate(unit, scope="top"):
     tag = unit["origin"]["tag"]
-    body = BENCHES[int(tag[1:])]
+    body = (BENCHES if scope == "top" else COMPONENTS)[int(tag[1:])]
     source = DATA / unit["file"]
     if digest(source.read_bytes()) != source.stem:
         raise ValueError(tag)
@@ -1101,7 +1379,7 @@ def simulate(unit):
     final $display("checked=%0d", checks);
 endmodule
 """
-    result = {"tag": tag, "file": unit["file"], "passed": False}
+    result = {"scope": scope, "tag": tag, "file": unit["file"], "passed": False}
     with tempfile.TemporaryDirectory(dir=ROOT) as work:
         Path(work, "bench.sv").write_text(bench)
         for cmd in [["iverilog", "-g2012", "-s", "tb", "-o", "sim", str(source),
@@ -1125,9 +1403,12 @@ if __name__ == "__main__":
         raise ValueError("missing or duplicate simulation units")
     with ThreadPoolExecutor(6) as pool:
         results = list(pool.map(simulate, units))
+        subset = [u for u in units if int(u["origin"]["tag"][1:]) in COMPONENTS]
+        components = list(pool.map(lambda u: simulate(u, "component"), subset))
+    write("components.jsonl", components)
     write("behavior.jsonl", results)
-    failures = [r for r in results if not r["passed"]]
+    failures = [r for r in results + components if not r["passed"]]
     for r in failures:
-        print("> ERR: [simulation]", r["tag"], r["diagnostic"])
-    print(f"> INFO: [simulation] cases={len(results)} failed={len(failures)} checks={sum(r.get('checks', 0) for r in results)}")
+        print("> ERR: [simulation]", r["tag"], r["scope"], r["diagnostic"])
+    print(f"> INFO: [simulation] top={len(results)} components={len(components)} failed={len(failures)} top_checks={sum(r.get('checks', 0) for r in results)}")
     raise SystemExit(bool(failures))
