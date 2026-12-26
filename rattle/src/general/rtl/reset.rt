@@ -1,0 +1,146 @@
+//! Consolidate only whole-word nonblocking reset assignments with
+//! exactly the same sampling event. Do not impose a data-write priority.
+use super::{Action, Expr, Module};
+use crate::general::clocking::unwrap_block;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn blocking_targets(a: &Action, blocked: &mut BTreeSet<String>) -> bool {
+    match a {
+        Action::Assign(_, _, true) => true,
+        Action::Assign(_, _, false) => crate::general::elab::writes(a, blocked).is_ok(),
+        Action::List(v) => v.iter().all(|item| blocking_targets(item, blocked)),
+        Action::Branch(_, x, y) => blocking_targets(x, blocked) && blocking_targets(y, blocked),
+        Action::Loop(id, _, _, _, body, _) => {
+            blocked.insert(id.clone());
+            blocking_targets(body, blocked)
+        }
+        Action::Covered(_, body) => blocking_targets(body, blocked),
+        _ => false,
+    }
+}
+
+fn reset_branch(a: &mut Action) -> &mut Action {
+    match a {
+        Action::List(v) if v.len() == 1 => reset_branch(&mut v[0]),
+        Action::Branch(_, yes, _) => yes,
+        _ => unreachable!(),
+    }
+}
+
+fn reset_test(test: &Expr, reset: &str, high: bool) -> bool {
+    match test {
+        Expr::Id(id) => high && id == reset,
+        Expr::Unary(op, x) if !high && op == "!" => matches!(&**x, Expr::Id(id) if id == reset),
+        _ => false,
+    }
+}
+
+// Separate event outputs retain every writer. Simultaneous edges may
+// both assign zero during reset, but never compete for the data update.
+pub(crate) fn shared_zero(module: &Module, name: &str) -> bool {
+    if module.plain_edges < 2 || module.synchronous.len() != module.plain_edges { return false; }
+    let pin = |id: &str| module.names.iter().any(|d| d.name == id && d.kind == "input"
+        && d.packed.is_none() && d.rows.is_none());
+    let mut clocks = BTreeSet::new();
+    let mut common = None;
+    let mut updates = 0;
+    for p in &module.synchronous {
+        let [clock, reset] = p.events.as_slice() else { return false };
+        if !pin(&clock.0) || !pin(&reset.0) || clock.0 == reset.0 { return false; }
+        if common.is_some_and(|prior| prior != reset) { return false; }
+        common = Some(reset);
+        let Action::Branch(test, yes, no) = unwrap_block(&p.code) else { return false };
+        if !reset_test(test, &reset.0, reset.1) { return false; }
+        let mut blocked = BTreeSet::new();
+        let mut data = BTreeSet::new();
+        if !blocking_targets(no, &mut blocked) || !blocked.is_empty()
+            || crate::general::elab::writes(no, &mut data).is_err() { return false; }
+        let mut zero = false;
+        let items = match &**yes {
+            Action::List(v) => v.as_slice(),
+            a => std::slice::from_ref(a),
+        };
+        for a in items {
+            let Action::Assign(Expr::Id(id), value, true) = a else { return false };
+            if id != name { continue; }
+            if zero || !matches!(value, Expr::Id(s) if s == "0" || s == "'0") { return false; }
+            zero = true;
+        }
+        if data.contains(name) {
+            if !zero { return false; }
+            updates += 1;
+        }
+        if zero { clocks.insert(clock.0.as_str()); }
+    }
+    clocks.len() > 1 && updates == 1
+}
+
+pub(super) fn combine(module: &mut Module, ordinary: &[usize]) {
+    let mut groups = BTreeMap::new();
+    for &i in ordinary {
+        let p = &module.synchronous[i];
+        let (reset, high) = &p.events[1];
+        let Action::Branch(test, _, _) = unwrap_block(&p.code) else { continue };
+        if reset_test(test, reset, *high) && p.events[0].0 != *reset {
+            groups.entry(p.events.clone()).or_insert_with(Vec::new).push(i);
+        }
+    }
+
+    for (edges, members) in groups {
+        if members.len() < 2 || !module.names.iter().any(|d| d.name == edges[1].0 &&
+            d.kind == "input" && d.packed.is_none() && d.rows.is_none()) { continue; }
+        let mut owners = BTreeMap::<String, Vec<usize>>::new();
+        let mut resets = BTreeMap::<String, Vec<(usize, Expr)>>::new();
+        let mut blocked = BTreeSet::new();
+        for &i in &members {
+            let Action::Branch(_, yes, no) = unwrap_block(&module.synchronous[i].code) else { continue };
+            let mut data = BTreeSet::new();
+            if !blocking_targets(no, &mut blocked) || crate::general::elab::writes(no, &mut data).is_err() {
+                continue;
+            }
+            let items = match &**yes {
+                Action::List(v) => v.as_slice(),
+                a => std::slice::from_ref(a),
+            };
+            if !items.iter().all(|a| matches!(a, Action::Assign(Expr::Id(_), _, true))
+                || crate::general::elab::writes(a, &mut blocked).is_ok()) { continue; }
+            for key in data { owners.entry(key).or_default().push(i); }
+            for a in items {
+                let Action::Assign(Expr::Id(name), value, _) = a else { continue };
+                let list = resets.entry(name.clone()).or_default();
+                if !matches!(value, Expr::Id(x) if x.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && !x.contains(['x','X','z','Z','?'])) || list.iter().any(|(j,v)| *j == i || v != value) {
+                    blocked.insert(name.clone());
+                }
+                list.push((i,value.clone()));
+            }
+        }
+        for (name, writes) in resets {
+            let Some([owner]) = owners.get(&name).map(Vec::as_slice) else { continue };
+            if blocked.contains(&name) || !writes.iter().any(|(i,_)| i != owner) { continue; }
+            if !module.names.iter().any(|d| d.name == name && d.rows.is_none() &&
+                matches!(d.kind.as_str(), "reg"|"logic"|"output")) { continue; }
+            // An extra reset-only write is either identical to the owner's
+            // reset or disjoint from every normal write by the same guard.
+            if !writes.iter().any(|(i,_)| i == owner) {
+                let dst = reset_branch(&mut module.synchronous[*owner].code);
+                let write = Action::Assign(Expr::Id(name.clone()), writes[0].1.clone(), true);
+                if let Action::List(list) = dst {
+                    list.push(write);
+                } else {
+                    let arm = std::mem::replace(dst, Action::List(vec![]));
+                    *dst = Action::List(vec![arm, write]);
+                }
+            }
+            for (i, _) in writes {
+                if i == *owner { continue; }
+                let src = reset_branch(&mut module.synchronous[i].code);
+                if let Action::List(v) = src {
+                    v.retain(|a| !matches!(a, Action::Assign(Expr::Id(id), _, _) if id == &name));
+                } else {
+                    *src = Action::List(vec![]);
+                }
+            }
+        }
+    }
+}

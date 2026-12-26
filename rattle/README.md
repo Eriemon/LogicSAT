@@ -45,7 +45,7 @@ c=tests/complex_rtl/test_gate.sv
 
 ## 复测
 
-最新的 [163 项专项优化](../docs/rattle/targeted.md)以 [d501ac5 的性能记录](../docs/rattle/performance.md)为基线。[三版计时驱动](../docs/tests/rattle/test_performance.md) 保留原先的超时计时方式，同时提供阻塞等待结果。
+[无标签设计逐项复核](../docs/rattle/sources.md)覆盖上一轮未完成的 154 份原件。[163 项性能优化](../docs/rattle/targeted.md)与[三版计时驱动](../docs/tests/rattle/test_performance.md)记录组合设计、公开样例和 SAT 的测量方法。
 
 在 Linux 选择可用逻辑 CPU。以下命令需要已构建的两个版本、Python 3、Icarus Verilog 和 vvp。在脚本名后传入待比较的 Rust 可执行文件。没有本地私有数据时只执行公开部分。
 

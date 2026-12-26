@@ -563,7 +563,7 @@ pub fn run(args: &[String]) -> Res<bool> {
         elab::expose_wire(lib.get_mut(top).ok_or("missing top")?, &id)?;
         eprintln!("> WARNING: [blif] explicit free input {id}");
     }
-    let d = Design::build(&lib, top, &f, 0)?;
+    let d = Design::build_checked(&lib, top, &f, 0, reference.is_none())?;
     if reference.is_some() {
         f.operands = Some(Default::default());
     }

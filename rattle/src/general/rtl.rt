@@ -2,6 +2,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+pub(super) mod reset;
 
 pub type Res<T> = Result<T, String>;
 
@@ -64,6 +65,9 @@ pub struct Module {
     pub body: Vec<Action>,
     pub start: Vec<Action>,
     pub synchronous: Vec<Process>,
+    // Nonzero only for an original module consisting entirely of plain
+    // two-edge always processes. A changed process count invalidates it.
+    pub plain_edges: usize,
     pub active_positions: BTreeMap<usize, usize>,
     pub functions: BTreeMap<String, (Range, Vec<Decl>, Action, bool)>,
 }
@@ -1444,10 +1448,12 @@ impl Reader {
             body: vec![],
             start: vec![],
             synchronous: vec![],
+            plain_edges: 0,
             active_positions: BTreeMap::new(),
             functions: BTreeMap::new(),
         };
         let mut types = BTreeMap::new();
+        let mut ordinary = Vec::new();
         while !self.eat("endmodule") {
             match self.peek() {
                 "typedef" => {
@@ -1579,6 +1585,7 @@ impl Reader {
                 }
                 "always" | "always_ff" | "always_comb" | "always_latch" => {
                     let combinational = self.peek() == "always_comb";
+                    let plain = self.peek() == "always";
                     let implicit = self.peek() == "always"
                         && (self.ts.get(self.i + 2).is_some_and(|s| s == "*")
                             || self.ts.get(self.i + 2).is_some_and(|s| s == "(")
@@ -1595,6 +1602,7 @@ impl Reader {
                         m.body
                             .push(Action::Active(vec![], Box::new(code), combinational));
                     } else {
+                        if plain && events.len() == 2 { ordinary.push(m.synchronous.len()); }
                         m.synchronous.push(Process { events, code });
                     }
                 }
@@ -1738,6 +1746,10 @@ impl Reader {
                     m.names.push(crate::general::cells::port("wire", n, 1));
                 }
             }
+        }
+        if ordinary.len() > 1 {
+            if ordinary.len() == m.synchronous.len() { m.plain_edges = ordinary.len(); }
+            reset::combine(&mut m, &ordinary);
         }
         m.functions = std::mem::take(&mut self.functions);
         Ok((name, m))

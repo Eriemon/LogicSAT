@@ -2211,6 +2211,10 @@ impl<'a> Design<'a> {
         Ok(flat)
     }
     pub fn build(lib: &'a Library, top: &str, f: &Logic, nesting: usize) -> Res<Self> {
+        Self::build_checked(lib, top, f, nesting, false)
+    }
+
+    pub(crate) fn build_checked(lib: &'a Library, top: &str, f: &Logic, nesting: usize, event_boundary: bool) -> Res<Self> {
         let _span = crate::general::profile::start(crate::general::profile::Stage::Model);
         if nesting > 24 {
             return Err("instance depth".into());
@@ -2301,6 +2305,7 @@ impl<'a> Design<'a> {
             }
         }
         let mut used = BTreeSet::new();
+        let mut shared = BTreeSet::new();
         for p in &module.synchronous {
             let mut locals = BTreeSet::new();
             local_targets(&p.code, &mut locals);
@@ -2314,8 +2319,13 @@ impl<'a> Design<'a> {
                 level: 0,
             }
             .driven_lanes(&p.code, &s, &mut lanes, &locals)?;
-            if let Some((name, k)) = used.intersection(&lanes).next() {
-                return Err(format!("multiple state drivers {name}[{k}]"));
+            for (name, k) in used.intersection(&lanes) {
+                if shared.contains(name) { continue; }
+                if !event_boundary || !crate::general::rtl::reset::shared_zero(module, name) {
+                    return Err(format!("multiple state drivers {name}[{k}]"));
+                }
+                shared.insert(name.clone());
+                design.separate_events = true;
             }
             used.extend(lanes);
             if p.events.len() > 2 {

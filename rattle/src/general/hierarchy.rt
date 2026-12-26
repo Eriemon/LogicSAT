@@ -83,6 +83,7 @@ impl Miter {
             body: vec![],
             start: vec![],
             synchronous: vec![],
+            plain_edges: 0,
             active_positions: BTreeMap::new(),
             functions: BTreeMap::new(),
         };

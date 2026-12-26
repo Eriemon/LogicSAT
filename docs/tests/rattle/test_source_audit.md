@@ -1,0 +1,11 @@
+# tests/rattle/test_source_audit.py
+
+复核提交 `dcded65` 的 154 个未解决源文件。先用原版程序指定 `LOGICSAT_BIN`，运行 [清单驱动](../benchmark/test_manifest.md) 的 `--sources --jobs 8`，将完整标准输出写入 `results/rattle/sources/baseline.jsonl`。本次基线有 991 项成功，其余未解决，驱动退出 1。
+
+在仓库根运行 `python3 -B tests/rattle/test_source_audit.py /path/to/yosys`。使用 Linux 的 timeout、Icarus、Verilator 与 Yosys。
+
+`main` 要求基线共 1145 条、未解决 ID 恰为 154 个。按 ID 与 manifest.jsonl 中无标签的 source 条目匹配，校验主文件路径，不根据新的通过情况删减分母。六个线程只处理相互独立的文件。输出 independent.jsonl 保留 ID、主文件、配套文件、三项退出状态和各自的首批诊断。
+
+`audit` 在临时目录按顺序写入未经改动的源字节，只接收清单内内容寻址的 .v 和 .sv 文件。先核对文件名与内容，再调用 Icarus 的 SystemVerilog 空目标展开、Verilator 静态检查、Yosys 的层次展开、过程转换、清理和 check -assert。工具看到的 unit0.sv 是主文件，之后依次是原始 support。三项均不运行候选自带的测试脚本。
+
+`check` 用参数数组启动命令。GNU timeout 管理整组进程，12 秒后终止，额外等待 2 秒后强制结束。超限单列 timeout，工具不可用时中止审计。独立工具能读入一份设计不能说明它只有一个合法驱动或一个稳定值。最终通过条件仍是原清单的完整映射与负例检查。
