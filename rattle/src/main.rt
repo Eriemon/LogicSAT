@@ -84,6 +84,13 @@ fn binary(values: &[u64], word: &[u32]) -> String {
     word.iter().rev().map(|&lit| if read(values, lit) & 1 != 0 { '1' } else { '0' }).collect()
 }
 
+fn output_value(values: &[u64], word: &[u32], width: usize) -> String {
+    if width == 1 && word.len() == 2 && read(values, word[1]) & 1 != 0 {
+        return "x".into();
+    }
+    binary(values, &word[..width])
+}
+
 fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<i32> {
     let deadline = timed.map(|t| t.0);
     let check_time = || -> Res<()> {
@@ -151,6 +158,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     }
     let mut g = Graph::new();
     g.deadline = deadline;
+    g.output_x = undef && !seq && (a.has_x || b.has_x);
     // For generated reduction networks a modular identity may discharge
     // every output before any carry chain is needed. This is proof-only.
     if !seq && a.generated() && b.generated() {
@@ -229,9 +237,9 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
                         lines.push(format!("v {} {} {}", j+1, name, binary(&vals, &input[k])));
                     }
                 }
-                for (k, &(name, _)) in a.outputs.iter().enumerate() {
-                    let u = binary(&vals, &lhs[k]);
-                    let v = binary(&vals, &rhs[k]);
+                for (k, &(name, width)) in a.outputs.iter().enumerate() {
+                    let u = output_value(&vals, &lhs[k], width);
+                    let v = output_value(&vals, &rhs[k], width);
                     if u != v {
                         if j+1 != frame { return Err("earlier difference during replay".into()); }
                         names.push(name);

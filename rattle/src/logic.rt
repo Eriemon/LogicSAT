@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 pub type Word = Vec<u32>;
 
+const EXHAUSTIVE_INPUTS: usize = 13;
 const LANES: [u64; 6] = [
     0xaaaaaaaaaaaaaaaa, 0xcccccccccccccccc, 0xf0f0f0f0f0f0f0f0,
     0xff00ff00ff00ff00, 0xffff0000ffff0000, 0xffffffff00000000,
@@ -19,6 +20,8 @@ pub struct Graph {
     terms: HashMap<Word, Vec<u32>>,
     atoms: HashMap<Word, u32>,
     pub defer_sums: bool,
+    // Only terminal scalar outputs may carry an explicit unknown flag.
+    pub output_x: bool,
     pub sum_width: usize,
     pub deadline: Option<std::time::Instant>,
 }
@@ -328,7 +331,7 @@ impl Graph {
     pub fn witness(&self, root: u32) -> Result<Option<Vec<u64>>, String> {
         if root == 0 { return Ok(None); }
         if self.defer_sums { return Err("deferred sums require concrete replay".into()); }
-        if self.inputs <= 13 {
+        if self.inputs <= EXHAUSTIVE_INPUTS {
             let mut input = vec![0u64; self.inputs];
             let mut bits = vec![0; self.nodes.len()];
             for base in (0..(1usize << self.inputs)).step_by(64) {
@@ -391,6 +394,9 @@ impl Graph {
     // One lane per possible deletion. Only commit changes that preserve
     // the observed difference, then retest earlier bits after each pass.
     pub fn minimize(&self, root: u32, model: &mut [u64]) {
+        // Exhaustive witness search visits assignments in numeric order.
+        // Clearing even one set bit would give an earlier assignment.
+        if self.inputs <= EXHAUSTIVE_INPUTS { return; }
         let mut values = vec![0; self.nodes.len()];
         let mut lanes = vec![0; model.len()];
         loop {

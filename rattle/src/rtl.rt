@@ -6,6 +6,8 @@ fn width(n: usize) -> Res<usize> {
 }
 
 fn literal(s: &str) -> Res<Word> {
+    if s == "1'b0" { return Ok(vec![0]); }
+    if s == "1'b1" { return Ok(vec![1]); }
     let (n, base, digits) = if let Some((size, rest)) = s.split_once('\'') {
         if rest.len() < 2 { return Err("invalid literal".into()); }
         let radix = match rest.as_bytes()[0] {
@@ -83,6 +85,8 @@ fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
                 if !c.is_ascii_alphanumeric() && c != b'_' && c != b'\'' { break; }
                 n += 1;
             }
+        } else if b == b'\'' && matches!(s.as_bytes().get(1), Some(b'0' | b'1')) {
+            n = 2;
         } else if s.len() >= 2 && s.as_bytes()[1].is_ascii()
             && matches!(&s[..2], "=="|"!="|"<="|">="|"<<"|">>"|"&&"|"||"|"~^"|"^~"|"~&"|"~|"|"**"|"++"|"--") {
             n = 2;
@@ -119,6 +123,7 @@ struct Signal<'a> {
     size: usize,
     count: usize,
     bits: Word,
+    xmask: u32,
     next: Word,
     driver: usize,
     state: bool,
@@ -130,6 +135,7 @@ struct Signal<'a> {
 pub struct Design<'a> {
     t: Vec<&'a str>,
     body: usize,
+    pub has_x: bool,
     header: Vec<Signal<'a>>,
     pub ports: Vec<(&'a str, usize)>,
     pub outputs: Vec<(&'a str, usize)>,
@@ -165,15 +171,34 @@ fn id(s: &str) -> bool {
 }
 
 impl<'a> Design<'a> {
-    // Skip unbounded expansion and four-state literals before loading
-    // the other side of a speculative, time-limited combinational query.
+    // A wide mux can share its entire graph with the opposite side. Avoid
+    // speculating on cascaded selectors and recombined arithmetic instead.
+    fn shallow_case(&self) -> bool {
+        let body = &self.t[self.body..];
+        let Some(start) = body.iter().position(|&t| t == "case") else { return false; };
+        if body[start+1..].iter().any(|t| matches!(*t, "begin"|"case"|"always"|"always_comb")) {
+            return false;
+        }
+        for (i, &token) in body.iter().enumerate() {
+            if matches!(token, "if"|"?"|"<=") { return false; }
+            if token == "=" && body.get(i+2) != Some(&";") {
+                // Allow a single binary operation per arm, such as a + b.
+                if body.get(i+4) != Some(&";") || !matches!(body[i+2], "+"|"-"|"&"|"|"|"^"|"~^"|"^~") {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn small_comb(&self) -> bool {
         let generated = self.generated();
         let inputs = self.ports.iter().map(|p| p.1).sum::<usize>();
-        self.clock.is_empty() && self.t.len() <= (if inputs <= 16 && !generated { 1024 } else { 512 }) && inputs <= 128
-            && (generated || inputs <= 32)
+        self.clock.is_empty() && self.t.len() <= (if inputs <= 16 && !generated { 1024 } else { 512 })
+            && (inputs <= 32 || (generated && inputs <= 128)
+                || (!generated && inputs <= 256 && self.shallow_case()))
             && !self.t.iter().any(|t| *t == "function" || (!generated && *t == "for")
-                || t.contains('\'') && t.contains(['x', 'X', 'z', 'Z']))
+                || (*t != "1'bx" && t.contains('\'') && t.contains(['x', 'X', 'z', 'Z'])))
     }
 
     // A single unrolled network cannot use the paired modular-sum proof.
@@ -223,7 +248,9 @@ impl<'a> Design<'a> {
         let mut clock = "";
         let mut state = Vec::new();
         let mut scan = body;
+        let mut has_x = false;
         while scan < t.len() {
+            has_x |= t[scan] == "1'bx";
             // These constructs cannot be elaborated by item/stmt. Decline
             // before building a potentially expensive graph for either side.
             if matches!(t[scan], "function"|"casez"|"casex"|"%"|"/") {
@@ -275,7 +302,7 @@ impl<'a> Design<'a> {
         // Bits in each state vector follow declaration order.
         let names = state;
         let header = p.vars;
-        Ok(Self { t, body, header, ports, outputs, state: shape, clock, names })
+        Ok(Self { t, body, has_x, header, ports, outputs, state: shape, clock, names })
     }
 
     pub fn frame(&self, g: &mut Graph, input: &[Word], q: &[Word]) -> Res<Frame> {
@@ -302,13 +329,14 @@ impl<'a> Design<'a> {
         if p.g.witness(p.invalid)?.is_some() { return Err("possible out-of-bounds read".into()); }
         let mut out = Vec::with_capacity(self.outputs.len());
         let mut next = Vec::with_capacity(q.len());
-        for v in p.vars {
+        for mut v in p.vars {
             if v.state {
                 if v.driver == 0 { return Err("undriven register".into()); }
                 next.push(v.next);
             }
             if v.kind == "output" {
                 if v.bits.contains(&UNKNOWN) { return Err(format!("incomplete output {}", v.name)); }
+                if p.g.output_x && v.size == 1 { v.bits.push(v.xmask); }
                 out.push(v.bits);
             }
         }
@@ -528,9 +556,17 @@ impl<'a> Expr<'a> {
                 }
                 a
             }
-            _ => a.iter().zip(&b).map(|(&x, &y)| match op {
-                "&" => g.and(x, y), "|" => g.or(x, y), "^" => g.xor(x, y), _ => g.xor(x, y) ^ 1,
-            }).collect(),
+            _ => {
+                // Both words have the context width and the left operand
+                // is dead after this operation. Reuse its storage.
+                for (x, &y) in a.iter_mut().zip(&b) {
+                    *x = match op {
+                        "&" => g.and(*x, y), "|" => g.or(*x, y),
+                        "^" => g.xor(*x, y), _ => g.xor(*x, y) ^ 1,
+                    };
+                }
+                a
+            }
         }
     }
 }
@@ -608,7 +644,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else { vec![UNKNOWN; size * count] };
         if bits.len() != size * count { return Err("bad state width".into()); }
         let next = if state { bits.clone() } else { Vec::new() };
-        self.vars.push(Signal { name, kind, size, count, bits, next, driver: 0, state, array, reg, nba: false });
+        self.vars.push(Signal { name, kind, size, count, bits, xmask: 0, next, driver: 0, state, array, reg, nba: false });
         Ok(())
     }
 
@@ -659,6 +695,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if tok == self.clock { return Err("clock used as data".into()); }
                 let k = self.find(tok)?;
                 let v = &self.vars[k];
+                if v.xmask != 0 { return Err("internal X requires general elaboration".into()); }
                 if v.nba && v.driver == self.driver { return Err("read after nonblocking write".into()); }
                 if self.explicit && !matches!(v.kind, "input"|"parameter"|"signed_parameter"|"integer") && v.driver != self.driver {
                     return Err("internal read outside sensitivity list".into());
@@ -688,6 +725,18 @@ impl<'a, 'b> Parser<'a, 'b> {
             let op = self.pop()?;
             let p = prec(op);
             let right = self.expr(p + 1)?;
+            // Zero extension commutes with AND, OR and XOR on unsigned
+            // scalar leaves. Inversion and signed operands need context.
+            if left.n == 1 && right.n == 1 && left.op.is_empty() && right.op.is_empty()
+                && matches!(op, "&"|"|"|"^") {
+                let (x, y) = (left.bits[0], right.bits[0]);
+                left.bits[0] = match op {
+                    "&" => self.g.and(x, y),
+                    "|" => self.g.or(x, y),
+                    _ => self.g.xor(x, y),
+                };
+                continue;
+            }
             let (n, args) = if op == "?" {
                 self.eat(":")?;
                 let other = self.expr(1)?;
@@ -795,6 +844,19 @@ impl<'a, 'b> Parser<'a, 'b> {
         Ok((1, parts))
     }
 
+    // Both terminals use value zero on X. This makes ordinary word
+    // comparison exact for 0, 1 and X, including X against X.
+    fn scalar_output(&mut self) -> Res<(Word, u32)> {
+        if self.take("1'bx") { return Ok((vec![0], 1)); }
+        let condition = self.expr(2)?.eval(self.g, 0);
+        self.eat("?")?;
+        let data = self.expr(2)?.eval(self.g, 1);
+        self.eat(":")?;
+        self.eat("1'bx")?;
+        let enabled = self.g.any(&condition);
+        Ok((vec![self.g.and(enabled, data[0])], enabled ^ 1))
+    }
+
     fn assign(&mut self, continuous: bool) -> Res<()> {
         let concat = self.take("{");
         let mut dest = Vec::new();
@@ -810,7 +872,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         if concat { self.eat("}")?; }
         let nba = self.explicit && self.take("<=");
         if !nba { self.eat(if self.sync { "<=" } else { "=" })?; }
-        let rhs = self.expression(n)?;
+        let (rhs, xmask) = if matches!(self.peek(), "'0"|"'1") && self.t.get(self.i+1) == Some(&";") {
+            (vec![u32::from(self.pop()? == "'1"); n], 0)
+        } else if self.g.output_x && n == 1 && !concat && self.vars[dest[0].0].kind == "output"
+            && self.vars[dest[0].0].size == 1
+            && self.t[self.i..].iter().take_while(|t| **t != ";").last() == Some(&"1'bx") {
+            self.scalar_output()?
+        } else {
+            (self.expression(n)?, 0)
+        };
         self.eat(";")?;
         let mut pos = 0;
         for (k, n, parts) in dest.into_iter().rev() {
@@ -826,6 +896,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 return Err(format!("invalid or multiple drivers {}", name));
             }
             v.driver = self.driver;
+            if v.xmask != 0 || xmask != 0 {
+                if parts.as_slice() != [(0, 1)] { return Err("dynamic X write".into()); }
+                v.xmask = xmask;
+            }
             let dst = if self.sync { &mut v.next } else { &mut v.bits };
             for (start, en) in parts {
                 for i in 0..n {
@@ -847,6 +921,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             if a.driver != self.driver && b.driver != self.driver { continue; }
             b.driver = self.driver;
             b.nba |= a.nba;
+            if a.xmask != b.xmask { b.xmask = self.g.mux(s, a.xmask, b.xmask); }
             let (x, y) = if b.state { (&a.next, &mut b.next) } else { (&a.bits, &mut b.bits) };
             if x == y { continue; }
             if s > 1 && x.len() >= 8 {
@@ -912,6 +987,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.take(":");
                 self.guard = self.g.and(parent, seen ^ 1);
                 self.stmt()?;
+            } else if !self.sync && !cases.is_empty() && cases.iter().all(|(_, arm)| {
+                arm.iter().zip(&self.vars).all(|(after, prior)| after.driver != self.driver
+                    || (prior.driver == self.driver && !prior.bits.contains(&UNKNOWN)))
+            }) {
+                // An unmatched selector retains this process's preassignment.
             } else {
                 if self.g.witness(seen ^ 1)?.is_some() { return Err("incomplete case".into()); }
                 self.vars = cases.last().ok_or("empty case")?.1.clone();

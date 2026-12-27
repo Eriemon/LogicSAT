@@ -1,5 +1,6 @@
 """Cross-check the standalone CLI. Run from the repository root on Linux."""
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -245,8 +246,51 @@ def arithmetic_paths(tmp):
                 require("v 1 a " + format(0x197AC0DE713B, "064b") in lines, lines)
 
 
+def strict_outputs(tmp):
+    """Cross-check every four-entry table over {0, 1, X}, including output replay."""
+    a, b = tmp / "left.sv", tmp / "right.sv"
+    args = ["equiv", "m", str(a), "--", str(b), "-enable_undef", "-set-def-inputs", "-verify"]
+    head = "module m(input [1:0] s, output reg y); always @* begin "
+    for values in itertools.product("01x", repeat=4):
+        arms = " ".join(f"2'd{i}: y=1'b{x};" for i, x in enumerate(values[:3]))
+        a.write_text(head + f"case(s) {arms} default: y=1'b{values[3]}; endcase end endmodule")
+        for fault, last in enumerate((values[3], {"0": "x", "x": "1", "1": "0"}[values[3]])):
+            b.write_text(head + f"y=1'b{last}; case(s) {arms} endcase end endmodule")
+            for exe in (RUST, RATTLE):
+                _, lines = execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+                if fault:
+                    require("v 1 s 11" in lines and f"v 1 y gold={values[3]} gate={last}" in lines, lines)
+
+    # The X arm is strict, and reading it internally requires the general engine.
+    header = "module m(input s, input a, output y); "
+    for lhs, rhs, fault in (
+        ("s ? a : 1'bx", "s ? a : 1'b0", 1),
+        ("s ? a : 1'bx", "~s ? 1'bx : a", 0),
+        ("s ? a : 1'bx", "s ? ~a : 1'bx", 1),
+    ):
+        a.write_text(header + f"assign y={lhs}; endmodule")
+        b.write_text(header + f"assign y={rhs}; endmodule")
+        for exe in (RUST, RATTLE):
+            execute(exe, args + ["-timeout", "10"], ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+    a.write_text("module m(input s,a, output y,z); assign y=s?a:1'bx; assign z=y&1'b0; endmodule")
+    b.write_text("module m(input s,a, output z,y); assign z=0; assign y=s?a:1'bx; endmodule")
+    for exe in (RUST, RATTLE):
+        execute(exe, args, ["EQUIVALENT"])
+
+    # A prior whole-word assignment remains live for unmatched selector values.
+    header = "module m(input [1:0] s, input [15:0] a,b,c, output reg [15:0] y); always @* begin "
+    body = "case(s) 0: y=a; 1: y=b; 2: y=c; "
+    for fill, explicit in (("'1", "16'hffff"), ("'0", "16'h0000")):
+        a.write_text(header + f"y={fill}; " + body + "endcase end endmodule")
+        for fault in (0, 1):
+            b.write_text(header + body + f"default: y={explicit} ^ 16'd{fault}; endcase end endmodule")
+            for exe in (RUST, RATTLE):
+                execute(exe, args + ["-timeout", "10"], ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
+
 def optimization_paths(tmp):
     """Check the timed dispatch, branch overlays, array bounds and mapped names."""
+    strict_outputs(tmp)
     a, b = tmp / "ref.sv", tmp / "candidate.sv"
     args = ["equiv", "m", str(a), "--", str(b), "-verify", "-timeout", "10"]
     # Reverse parity across enough inputs to grow both BDD tables. An
