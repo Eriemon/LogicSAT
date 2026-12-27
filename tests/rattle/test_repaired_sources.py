@@ -42,21 +42,34 @@ def store(path, content):
 
 
 def check_header(tag, original, repaired):
-    # Only normalize the four documented header defects, never port names.
+    # Construct the entire expected declaration from the original. Keep all
+    # other names, directions, widths and positions subject to comparison.
     def header(data):
         text = re.sub(r"/\*.*?\*/|//[^\n]*", "", data.decode("utf-8"), flags=re.S)
         return re.sub(r"\s+", "", text.split(");", 1)[0])
 
     before = header(original)
     n = int(tag[1:])
-    if 26 <= n <= 33:
+    if 7 <= n <= 11:
+        before += (",outputregcompletion_valid,outputregcompletion_rw,"
+                   "outputreg[DATA_WIDTH-1:0]completion_data")
+    elif 26 <= n <= 33:
         before = before.replace("binary_to_gray(", "binary_to_gray#(")
     elif 48 <= n <= 51:
         before = re.sub(r"parameterlogic(DATA_WIDTH|STROBE_WIDTH)", r"parameterinteger\1", before)
     elif n == 78:
         before = before.replace("[ENCODED_DATA-1:0]", "[PARITY_BIT+DATA_WIDTH:0]")
+    elif n == 89:
+        before = before.replace("inputwiresigned[3:0]a,inputwiresigned[3:0]b,", "")
+    elif n == 112:
+        before = before.replace("parameterADDR_WIDTH=8)", "parameterADDR_WIDTH=8,"
+                                "localparamintegerBUS_WIDTH=(NUM_INTERRUPTS<=16&&ADDR_WIDTH<=8)?16:32)")
+        before = before.replace("[31:0]pwdata", "[BUS_WIDTH-1:0]pwdata")
+        before = before.replace("[31:0]prdata", "[BUS_WIDTH-1:0]prdata")
     elif n == 149:
         before = before.replace("NumLevels=$clog2(NumSrc)-1", "NumLevels=$clog2(NumSrc)")
+    elif n == 169:
+        before = before.replace("outputwireinterrupt", "outputwireirq")
     if before != header(repaired):
         raise ValueError(f"unexpected header difference in {tag}")
 
@@ -158,6 +171,10 @@ def verify(units):
     lint = {r["id"]: r for r in diagnostics}
     if len(diagnostics) != len(units) or set(lint) != set(observed):
         raise ValueError("incomplete independent checks")
+    simulations = rows(ROOT / "behavior.jsonl")
+    by_tag = {r["tag"]: r for r in simulations}
+    if len(simulations) != len(units) or set(by_tag) != {r["origin"]["tag"] for r in units}:
+        raise ValueError("incomplete top simulations")
     failures = 0
     for row in units:
         r = observed[row["id"]]
@@ -170,7 +187,11 @@ def verify(units):
         independent_ok = (checks["iverilog"]["rc"] == checks["verilator"]["rc"] == 0
                           and checks["modules"] and not warnings
                           and checks.get("slang", checks["yosys"])["rc"] == 0)
-        if not (independent_ok and r["verified"] and r["detected"] and r["inverted_port"]):
+        sim = by_tag[row["origin"]["tag"]]
+        if sim["file"] != row["file"] or sim["scope"] != "top":
+            raise ValueError("stale or non-top simulation")
+        if not (independent_ok and r["verified"] and r["detected"] and r["inverted_port"]
+                and sim["passed"] and sim["checks"] > 0):
             failures += 1
             print("> ERR: [repair]", row["origin"]["tag"], warnings, r["diagnostic"])
     print(f"> INFO: [repair] passed {len(units) - failures}/{len(units)}")

@@ -467,29 +467,68 @@ BIST = """
     end
 """
 MSHR = """
+    localparam DELAYED = RETIRE_DELAY;
     reg reset, allocate_valid;
     reg [9:0] allocate_addr;
     wire allocate_ready, allocate_pending;
     wire [4:0] allocate_id, allocate_previd;
     reg finalize_valid;
     reg [4:0] finalize_id;
-    cache_mshr dut(.clk(clk), .reset(reset), .allocate_valid(allocate_valid),
-        .allocate_ready(allocate_ready), .allocate_addr(allocate_addr), .allocate_rw(1'b0),
-        .allocate_data('0), .allocate_id(allocate_id), .allocate_pending(allocate_pending),
-        .allocate_previd(allocate_previd), .finalize_valid(finalize_valid), .finalize_id(finalize_id));
+    reg allocate_rw;
+    reg [55:0] allocate_data;
+    wire completion_valid, completion_rw;
+    wire [55:0] completion_data;
+    cache_mshr dut(.*);
+
+    // Model only accepted public requests. No reads of the DUT's storage.
+    reg [31:0] occupied;
+    reg [56:0] record [0:31];
+    reg queued;
+    reg [4:0] queued_id;
+    task advance;
+        reg accepted, requested, retiring;
+        reg [4:0] slot;
+        reg [56:0] expected;
+        begin
+            #1;
+            if (reset) begin
+                occupied = 0;
+                queued = 0;
+                queued_id = 0;
+            end
+            accepted = !reset && allocate_valid && allocate_ready;
+            requested = !reset && finalize_valid && occupied[finalize_id];
+            slot = DELAYED ? queued_id : finalize_id;
+            retiring = occupied[slot] && (DELAYED ? queued : requested);
+            expected = retiring ? record[slot] : 0;
+            queued = requested;
+            queued_id = finalize_id;
+            tick;
+            check(completion_valid == retiring);
+            check({completion_rw, completion_data} == expected);
+            if (accepted) begin
+                check(!occupied[allocate_id]);
+                occupied[allocate_id] = 1;
+                record[allocate_id] = {allocate_rw, allocate_data};
+            end
+            if (retiring) occupied[slot] = 0;
+        end
+    endtask
     initial begin
         reset = 1;
         allocate_valid = 0;
         finalize_valid = 0;
         finalize_id = 0;
-        tick;
+        advance;
         reset = 0;
-        tick;
+        advance;
         allocate_valid = 1;
         for (i = 0; i < 32; i = i+1) begin
             allocate_addr = i;
+            allocate_rw = i[0];
+            allocate_data = 56'h8123456789abcd ^ (56'h01010101010101 * i);
             check(allocate_ready);
-            tick;
+            advance;
             check(allocate_id == i && !allocate_pending);
         end
         check(!allocate_ready);
@@ -497,28 +536,69 @@ MSHR = """
         // Free two entries in reverse order, then chain both behind the same line.
         finalize_valid = 1;
         finalize_id = 29;
-        tick;
+        advance;
         finalize_id = 6;
-        tick;
+        advance;
         finalize_valid = 0;
-        repeat (2) tick;
+        repeat (2) advance;
         allocate_addr = 19;
         allocate_valid = 1;
+        allocate_data = 56'hfa7309be12ec44;
+        allocate_rw = 1;
         check(allocate_ready);
-        tick;
+        advance;
         check(allocate_pending && allocate_id == 6 && allocate_previd == 19);
-        tick;
+        allocate_data = 56'h0723456789ab5e;
+        allocate_rw = 0;
+        advance;
         check(allocate_pending && allocate_id == 29 && allocate_previd == 6);
         check(!allocate_ready);
         allocate_valid = 0;
         finalize_valid = 1;
         finalize_id = 29;
-        tick;
+        advance;
         finalize_valid = 0;
-        repeat (2) tick;
+        repeat (2) advance;
         allocate_valid = 1;
-        tick;
+        allocate_data = 56'hffffffffffffff;
+        allocate_rw = 1;
+        advance;
         check(allocate_pending && allocate_id == 29 && allocate_previd == 6);
+        // Drain every slot in a permutation and request the last ID twice.
+        allocate_valid = 0;
+        finalize_valid = 1;
+        for (i = 0; i < 32; i = i+1) begin
+            finalize_id = (i * 13 + 29) % 32;
+            advance;
+        end
+        advance;
+        finalize_valid = 0;
+        repeat (2) advance;
+        check(occupied == 0);
+        // An invalid completion must not cancel a simultaneous new entry.
+        allocate_valid = 1;
+        allocate_data = 56'habcdef12345678;
+        allocate_rw = 0;
+        finalize_id = 0;
+        finalize_valid = 1;
+        advance;
+        check(allocate_id == 0);
+        allocate_valid = 0;
+        advance;
+        finalize_valid = 0;
+        advance;
+        check(occupied == 0);
+        // Reset while a completion is in flight must never leak a stale result.
+        allocate_valid = 1;
+        advance;
+        allocate_valid = 0;
+        finalize_valid = 1;
+        advance;
+        reset = 1;
+        advance;
+        reset = 0;
+        advance;
+        advance;
     end
 """
 
@@ -885,6 +965,63 @@ IRQ = """
         check(cpu_interrupt && interrupt_service == 4);
     end
 """
+APB_FIELDS = """
+    reg rst_n, pclk, pwrite;
+    reg [7:0] paddr;
+    reg [31:0] value;
+    wire [15:0] narrow;
+    wire [31:0] wide;
+    wire ready, ready_wide, active, active_wide;
+    reg [31:0] requests;
+    wire [3:0] service;
+    wire [31:0] service_wide;
+    wire [7:0] vector;
+    wire [11:0] vector_wide;
+    interrupt_controller_apb dut(.clk(clk), .rst_n(rst_n), .interrupt_requests(requests[3:0]),
+        .interrupt_service(service), .cpu_ack(1'b0), .cpu_interrupt(active), .interrupt_vector(vector),
+        .pclk(pclk), .presetn(rst_n), .psel(1'b1), .penable(1'b1), .pwrite(pwrite),
+        .paddr(paddr), .pwdata(value[15:0]), .prdata(narrow), .pready(ready));
+    interrupt_controller_apb #(.NUM_INTERRUPTS(32), .ADDR_WIDTH(12)) wide_dut(
+        .clk(clk), .rst_n(rst_n), .interrupt_requests(requests), .interrupt_service(service_wide),
+        .cpu_ack(1'b0), .cpu_interrupt(active_wide), .interrupt_vector(vector_wide),
+        .pclk(pclk), .presetn(rst_n), .psel(1'b1), .penable(1'b1), .pwrite(pwrite),
+        .paddr({4'd0,paddr}), .pwdata(value), .prdata(wide), .pready(ready_wide));
+    task write_field(input [7:0] addr, input [31:0] data);
+        begin
+            paddr = addr;
+            value = data;
+            pwrite = 1;
+            #1 pclk = 1;
+            #1 pclk = 0;
+            pwrite = 0;
+            #1;
+            check(ready && ready_wide);
+        end
+    endtask
+    initial begin
+        rst_n = 0;
+        pclk = 0;
+        requests = 0;
+        tick;
+        rst_n = 1;
+        check($bits(dut.pwdata) == 16 && $bits(dut.prdata) == 16);
+        check($bits(wide_dut.pwdata) == 32 && $bits(wide_dut.prdata) == 32);
+        write_field(0, 32'hab02);
+        check(narrow == 16'hab02 && wide == 32'hab02);
+        write_field(0, 32'hff06);
+        value = 2;
+        #1;
+        check(narrow == 16'hab02 && wide == 32'hab02);
+        write_field(1, 32'h80000004);
+        check(narrow == 4 && wide == 32'h80000004);
+        write_field(2, 32'h000ac302);
+        check(narrow == 16'hc302 && wide == 32'h000ac302);
+        requests = 4;
+        repeat (3) tick;
+        check(active && service == 4 && vector == 8'hc3);
+        check(active_wide && service_wide == 4 && vector_wide == 12'hac3);
+    end
+"""
 PRIORITY = """
     reg rst_n;
     reg [9:0] interrupt_requests;
@@ -1054,15 +1191,17 @@ SERIAL = """
     end
 """
 TIMER = """
-    reg reset, axi_write_en;
+    reg reset, axi_write_en, axi_read_en;
     reg [3:0] axi_addr;
     reg [31:0] axi_wdata;
-    wire interrupt;
-    ttc_counter_lite dut(.clk(clk), .reset(reset), .axi_write_en(axi_write_en), .axi_read_en(1'b0),
-                         .axi_addr(axi_addr), .axi_wdata(axi_wdata), .interrupt(interrupt));
+    wire [31:0] axi_rdata;
+    wire irq;
+    ttc_counter_lite dut(.*);
     initial begin
         reset = 1;
+        axi_read_en = 0;
         tick;
+        check(!irq);
         reset = 0;
         axi_write_en = 1;
         axi_addr = 3;
@@ -1070,11 +1209,19 @@ TIMER = """
         tick;
         axi_write_en = 0;
         tick;
-        check(interrupt);
+        check(irq);
         axi_addr = 4;
+        axi_read_en = 1;
+        tick;
+        check(irq && axi_rdata == 1);
+        axi_read_en = 0;
         axi_write_en = 1;
         tick;
-        check(!interrupt);
+        check(!irq);
+        axi_addr = 3;
+        axi_wdata = 1;
+        tick;
+        check(!irq);
     end
 """
 PRICE = """
@@ -1163,7 +1310,7 @@ LEARN = """
     wire signed [3:0] w1, w2, bias;
     wire [3:0] present_state, next_state;
     integer x, y, t, total_a, total_b, total_bias, sample;
-    hebbian_rule dut(.a(4'sd1), .b(-4'sd1), .*);
+    hebbian_rule dut(.*);
     initial begin
         rst = 0;
         start = 0;
@@ -1374,6 +1521,8 @@ def benches():
     for n in range(60, 64):
         dut = "gcd_3_ip dut(clk,rst,a,b,c,go,value,done);" if n < 62 else "gcd_top dut(clk,rst,a,b,go,value,done);"
         tests[n] = GCD.replace("DUT", dut).replace("LIMIT", "4096" if n < 62 else "256")
+    for n in range(7, 12):
+        tests[n] = MSHR.replace("RETIRE_DELAY", "1" if n == 9 else "0")
     tests[117] = MATRIX.replace("PORTS", ".*").replace("CHECK_RESULT", "check(matrix_c == expected[i]);")
     check_pipe = """check(valid_out == (i >= 3 && (i-3)%4 != 1));
             if (valid_out) check(matrix_c == expected[i-3]);"""
@@ -1428,7 +1577,7 @@ def benches():
     mapped = IR.replace("VALID_PIN", "ir_output_valid").replace("SCALE", "10")
     mapped = mapped.replace("DATA_PINS", ".ir_device_address_out(received[11:7]), .ir_function_code_out(received[6:0])")
     mapped = mapped.replace("EXPECTED", "12'h204")
-    tests.update({100: irq, 105: irq, 111: apb_irq, 112: apb_irq, 116: mapped})
+    tests.update({100: irq, 105: irq, 111: apb_irq, 112: APB_FIELDS, 116: mapped})
     for lo, hi, bench in [(91, 98, TAG), (107, 110, PRIORITY), (113, 115, frame),
                           (130, 132, CHARACTERS), (155, 161, BAUD)]:
         tests.update(dict.fromkeys(range(lo, hi + 1), bench))
