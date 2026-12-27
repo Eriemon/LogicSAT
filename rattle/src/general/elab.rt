@@ -345,6 +345,29 @@ struct State {
 }
 
 impl State {
+    // A speculative process inherits the current checks. A symbolic arm
+    // produces only its own guarded effects, merged by the caller.
+    fn fork(&self, clocked: bool, guard: Option<Lit>) -> Self {
+        let mut path = Vec::with_capacity(self.path.len() + usize::from(guard.is_some()));
+        path.extend_from_slice(&self.path);
+        path.extend(guard);
+        Self {
+            vars: self.vars.fork(),
+            pending: if clocked { self.pending.fork() } else { self.pending.clone() },
+            widths: self.widths.clone(),
+            signed: self.signed.clone(),
+            arrays: self.arrays.clone(),
+            offsets: self.offsets.clone(),
+            assertions: if guard.is_some() { Vec::new() } else { self.assertions.clone() },
+            assumptions: if guard.is_some() { Vec::new() } else { self.assumptions.clone() },
+            writes: if guard.is_some() { Vec::new() } else { self.writes.clone() },
+            track_writes: self.track_writes,
+            immediate: self.immediate.clone(),
+            unresolved: self.unresolved.clone(),
+            path,
+        }
+    }
+
     // Expand up to the two accepted unpacked dimensions consistently
     // for ports, stored state and asynchronous reset coverage.
     fn words(&self, name: String) -> Vec<String> {
@@ -440,22 +463,59 @@ fn decimal_index(e: &Expr, predicate: bool) -> Option<u32> {
     }
 }
 
-// Only a single expression with no nested calls can safely omit the
-// caller's signal table. All free names must resolve in the local scope.
-fn local_only(e: &Expr, widths: &Widths) -> bool {
-    let local = |arg: &Expr| local_only(arg, widths);
+// Equality against a constant has one matching rail per defined bit.
+// Preserve the low-to-high gate order and let binary handle X semantics.
+fn index_match(f: &Logic, addr: &Word, value: u128) -> Bit {
+    if addr.iter().any(|b| !b.known() || b.one == 0) {
+        return f.binary("==", addr.clone(), number(value, addr.len()))[0];
+    }
+    Bit::bool(f.all(addr.iter().enumerate().map(|(i, b)| {
+        if i < 128 && value >> i & 1 != 0 { b.one } else { b.zero }
+    })))
+}
+
+// Nested function calls can read free names not present in the arguments.
+fn local_only(e: &Expr, state: &State) -> bool {
+    let local = |arg: &Expr| local_only(arg, state);
     match e {
-        Expr::Id(n) => widths.contains_key(n) || n.starts_with(|c: char| c.is_ascii_digit() || c == '\''),
+        Expr::Id(n) => state.widths.contains_key(n) || n.starts_with(|c: char| c.is_ascii_digit() || c == '\''),
         Expr::Unary(_, x) => local(x),
         Expr::Binary(_, x, y) | Expr::Repeat(x, y) => local(x) && local(y),
         Expr::Choice(c, x, y) => local(c) && local(x) && local(y),
-        Expr::Slice(x, i, r) => local(x) && local(i) && r.as_ref().is_none_or(|(_, b)| local(b)),
+        Expr::Slice(x, i, r) => {
+            (local(x) || matches!(&**x, Expr::Id(n) if state.arrays.contains_key(n)))
+                && local(i) && r.as_ref().is_none_or(|(_, b)| local(b))
+        }
         Expr::Join(parts) => parts.iter().all(local),
         Expr::Call(..) => false,
     }
 }
 
+// A function can skip the caller snapshot only when every remaining
+// control, address and data expression is resolved in its own scope.
+fn local_step(action: &Action, state: &State) -> bool {
+    let local = |e: &Expr| local_only(e, state);
+    let step = |a: &Action| local_step(a, state);
+    match action {
+        Action::Assign(dst, src, false) => local(dst) && local(src),
+        Action::List(items) => items.iter().all(step),
+        Action::Branch(test, yes, no) => local(test) && step(yes) && step(no),
+        Action::Loop(id, init, test, next, body, _) => {
+            state.widths.contains_key(id) && local(init) && local(test) && local(next) && step(body)
+        }
+        Action::Covered(tests, body) => tests.iter().all(local) && step(body),
+        _ => false,
+    }
+}
+
 pub fn static_value(lib: &Library, module: &Module, f: &Logic, e: &Expr) -> Res<usize> {
+    // A parameter-free literal bound needs neither an empty Design nor
+    // a second signal table. Keep parameter declaration checks otherwise.
+    if let Some(value) = decimal_index(e, true) {
+        if !module.names.iter().any(|d| matches!(d.kind.as_str(), "parameter" | "localparam")) {
+            return Ok(value as usize);
+        }
+    }
     let empty = Design {
         lib,
         module,
@@ -1114,6 +1174,21 @@ impl<'a, 'b> Eval<'a, 'b> {
                         }
                     }
                 }
+                // Generated memory masks select fixed lanes. Do not build a
+                // 32-bit address for a plain decimal packed bit selection.
+                if let (Expr::Id(id), Expr::Id(_), None) = (&**base, &**index, r) {
+                    if !s.arrays.contains_key(id) && !s.offsets.contains_key(id) {
+                        if let (Some(k), Some(word)) = (decimal_index(index, false), s.vars.get(id)) {
+                            if let Some(&bit) = word.get(k as usize) {
+                                return extend(if k == 0 && word.len() > 1 {
+                                    f.low(word, 1)
+                                } else {
+                                    vec![bit]
+                                });
+                            }
+                        }
+                    }
+                }
                 let (addr, below) = self.position(base, index, r, s, natural)?;
                 if let Expr::Id(id) = &**base {
                     if let Some(&(lo, hi)) = s.arrays.get(id) {
@@ -1194,28 +1269,27 @@ impl<'a, 'b> Eval<'a, 'b> {
                                 && (addr.len() >= usize::BITS as usize
                                     || (i as usize) < (1usize << addr.len()))
                             {
-                                let eq =
-                                    f.binary("==", addr.clone(), number(i as u128, addr.len()))[0];
+                                let eq = index_match(f, &addr, i as u128);
                                 acc = f.mux(eq, &read(i)?, &acc);
                             }
                         }
                         return extend(acc);
                     }
                 }
-                let mut bits = if let Expr::Id(name) = &**base {
-                    if let Some(word) = s.vars.get(name) {
-                        word.clone()
-                    } else {
-                        self.eval(base, s, 0)?
-                    }
-                } else {
-                    self.eval(base, s, 0)?
+                // Static slices need only the selected lanes. A dynamic
+                // shift takes ownership below, after the index is classified.
+                let bits = match &**base {
+                    Expr::Id(name) => match s.vars.get(name) {
+                        Some(word) => std::borrow::Cow::Borrowed(word),
+                        None => std::borrow::Cow::Owned(self.eval(base, s, 0)?),
+                    },
+                    _ => std::borrow::Cow::Owned(self.eval(base, s, 0)?),
                 };
                 if let Some(n) = integer(&addr) {
                     let i = usize::try_from(n).map_err(|_| "index overflow")?;
                     if below > 0 {
                         let mut word = f.unknowns(below);
-                        word.extend(bits.into_iter().take(natural - below));
+                        word.extend(bits.iter().take(natural - below).copied());
                         word.resize_with(natural, || f.unknown());
                         word
                     } else if natural > bits.len().saturating_sub(i) {
@@ -1231,6 +1305,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     if bits.iter().any(|b| b.one == 0) {
                         return Err("undriven slice".into());
                     }
+                    let mut bits = bits.into_owned();
                     let take = (usize::BITS - bits.len().leading_zeros()) as usize;
                     for (j, &c) in addr.iter().take(take).enumerate() {
                         let mut shifted = bits.clone();
@@ -1322,6 +1397,22 @@ impl<'a, 'b> Eval<'a, 'b> {
                 }
             }
             Expr::Binary(op, x, y) => {
+                // Compare a fully driven unsigned row address in place. The
+                // omitted upper bits would be zero on both operands.
+                if op == "==" {
+                    if let (Expr::Id(id), Expr::Id(_)) = (&**x, &**y) {
+                        if let (Some(row), Some(word)) = (decimal_index(y, false), s.vars.get(id)) {
+                            if id != "$initstate" && !s.signed.contains(id)
+                                && s.widths.get(id) == Some(&word.len())
+                                && (1..=8192).contains(&word.len())
+                                && (word.len() >= 32 || row < 1u32 << word.len())
+                                && word.iter().all(|b| b.one != 0 && b.known())
+                            {
+                                return extend(vec![index_match(f, word, row as u128)]);
+                            }
+                        }
+                    }
+                }
                 if f.gold_x && !f.gate.get() && matches!(&**op, "===" | "!==") {
                     f.x_sensitive.set(true);
                 }
@@ -1349,6 +1440,14 @@ impl<'a, 'b> Eval<'a, 'b> {
                         && self.is_signed(x, s)
                         && (shift || self.is_signed(y, s));
                     let mut a = self.context(x, s, wc, wc != 0 && !signed)?;
+                    // Memory mapping emits repeated comparisons against
+                    // nonnegative unsized row numbers. Context has already
+                    // performed the left operand's signed or zero extension.
+                    if op == "==" && matches!(&**y, Expr::Id(_)) {
+                        if let Some(value) = decimal_index(y, false) {
+                            return extend(vec![index_match(f, &a, value as u128)]);
+                        }
+                    }
                     let mut b = if shift {
                         self.eval(y, s, 0)?
                     } else {
@@ -1533,10 +1632,13 @@ impl<'a, 'b> Eval<'a, 'b> {
                         };
                         // Only the prefix above may be reused across calls. Read
                         // free module signals in the current frame after the prefix.
-                        let closed = matches!(&steps[first..],
-                            [Action::Assign(Expr::Id(dst), rhs, false)]
-                            if dst == name && local_only(rhs, &local.widths));
-                        if !closed {
+                        if steps[first..].iter().all(|a| local_step(a, &local)) {
+                            // Writing arguments into a shared prefix must not
+                            // clone the entire initialized local array.
+                            if first != 0 {
+                                local.vars = local.vars.fork();
+                            }
+                        } else {
                             let flat;
                             let values = if s.vars.parent.is_some() {
                                 flat = s.vars.clone().owned();
@@ -1678,7 +1780,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     }
                     let map = if later { &mut s.pending } else { &mut s.vars };
                     for (i, key) in names.into_iter().enumerate() {
-                        let hit = f.binary("==", addr.clone(), number(i as u128, addr.len()))[0];
+                        let hit = index_match(f, &addr, i as u128);
                         let prior = map.get(&key).ok_or("uninitialized array column")?;
                         let result = f.mux(hit, &bits, prior);
                         map.insert(key, result);
@@ -1713,7 +1815,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     let active = if constant.is_some() {
                         ONE
                     } else {
-                        f.binary("==", index.clone(), number(sel as u128, index.len()))[0]
+                        index_match(f, &index, sel as u128)
                     };
                     for (bit, &value) in bits.iter().enumerate() {
                         let Some(dst) =
@@ -1747,8 +1849,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     {
                         continue;
                     }
-                    let hit =
-                        f.binary("==", address.clone(), number(row as u128, address.len()))[0];
+                    let hit = index_match(f, &address, row as u128);
                     let map = if later { &mut s.pending } else { &mut s.vars };
                     let data = map.get_mut(&varname(id, row)).ok_or("undriven array row")?;
                     for &(dst, value, enabled) in &lanes {
@@ -1786,7 +1887,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                             continue;
                         }
                         let key = varname(id, i);
-                        let eq = f.binary("==", addr.clone(), number(i as u128, addr.len()))[0];
+                        let eq = index_match(f, &addr, i as u128);
                         let map = if later { &mut s.pending } else { &mut s.vars };
                         let prev = map.get(&key).ok_or("uninitialized indexed write")?;
                         let next = f.mux(eq, &bits, prev);
@@ -1805,7 +1906,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                         if addr.len() < usize::BITS as usize && i >= (1usize << addr.len()) {
                             break;
                         }
-                        let hit = f.binary("==", addr.clone(), number(i as u128, addr.len()))[0];
+                        let hit = index_match(f, &addr, i as u128);
                         for (j, bit) in bits.iter().take(bound - i).enumerate() {
                             word[i + j] = f.mux(hit, &[*bit], &[word[i + j]])[0];
                         }
@@ -1960,17 +2061,9 @@ impl<'a, 'b> Eval<'a, 'b> {
                         }
                     }
                 }
-                let mut high = s.clone();
-                high.vars = s.vars.fork();
-                if clocked {
-                    high.pending = s.pending.fork();
-                }
-                high.assertions.clear();
-                high.assumptions.clear();
-                high.writes.clear();
+                let mut high = s.fork(clocked, Some(if f.gold_x { -test.zero } else { test.one }));
                 let mut low = high.clone();
-                high.path.push(if f.gold_x { -test.zero } else { test.one });
-                low.path.push(-test.one);
+                low.path[s.path.len()] = -test.one;
                 self.execute(yes, &mut high, clocked)?;
                 self.execute(no, &mut low, clocked)?;
                 s.unresolved
@@ -2616,8 +2709,7 @@ impl<'a> Design<'a> {
         if self.inputs.len() != input.len() || self.regs.len() != state.len() {
             return Err("incomplete frame binding".into());
         }
-        s.vars.local.extend(input.clone());
-        s.vars.local.extend(state.clone());
+        s.vars.local.extend(input.iter().chain(state).map(|(k, v)| (k.clone(), v.clone())));
         // async2sync keeps the sampled storage separate from the visible
         // reset mux. All combinational consumers see reset immediately.
         if let Some((pin, high, values)) = &self.visible_reset {
@@ -2663,8 +2755,7 @@ impl<'a> Design<'a> {
                     }
                     continue;
                 }
-                let mut tmp = s.clone();
-                tmp.vars = s.vars.fork();
+                let mut tmp = s.fork(false, None);
                 match ctx.execute(a, &mut tmp, false) {
                     Ok(()) => {
                         tmp.vars.commit(&mut s.vars);
@@ -2950,9 +3041,7 @@ impl<'a> Design<'a> {
         };
         let mut result = vec![];
         for process in &self.module.synchronous {
-            let mut one = s.clone();
-            one.vars = s.vars.fork();
-            one.pending = s.pending.fork();
+            let mut one = s.fork(true, None);
             let mut fields = Signals::new();
             for (i, (name, edge)) in process.events.iter().enumerate() {
                 if name == "$global_clock" && !s.widths.contains_key(name) {
