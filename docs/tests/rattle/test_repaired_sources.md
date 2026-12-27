@@ -27,10 +27,18 @@
 D=results/rattle/repairs
 python3 -B tests/rattle/test_repaired_sources.py --lint "$YOSYS"
 LOGICSAT_BIN=rattle/logicsat "$D/manifest" --sources --jobs 8 >"$D/mapped.jsonl" 2>"$D/mapped.log"
-python3 -B tests/rattle/test_repaired_sources.py --verify
 python3 -B tests/rattle/test_repair_behavior.py
+python3 -B tests/rattle/test_repaired_sources.py --verify
 ```
 
-`independent` 在六个线程中复用[原工具检查](test_source_audit.md)的临时目录、进程组超时和错误筛选。Icarus 以 SystemVerilog 2012 展开，Verilator 使用非致命警告，Yosys 执行层次解析、过程转换、清理和 check -assert。U100、U105 使用未打包数组端口，额外以 Slang 读取相同源码再执行相同结构检查，两个前端结果一并留存。Verilator 返回零时仍要查看诊断。
+`independent` 在六个线程中复用[原工具检查](test_source_audit.md)的临时目录、进程组超时和错误筛选。Icarus 以 SystemVerilog 2012 展开，Verilator 按同名模块文件执行严格的 `--lint-only -Wall`，Yosys 执行层次解析、过程转换、清理和 check -assert。U100、U105 使用未打包数组端口，额外以 Slang 读取相同源码再执行相同结构检查，两个前端结果一并留存。Verilator 返回零时仍要查看诊断。
 
-`verify` 逐项对照映射记录、独立检查与本轮清单的 ID、主文件和依赖，检查空标签以及正向回读和可见输出反相检测标志。缺失记录、错配、重复、未通过或未反相都导致失败。读取完整 Verilator 分类计数中的 UNOPTFLAT。出现该警告时即使工具退出码为零也不通过，缺失 warnings 字段时拒用旧报告。其他诊断保留原始分类并单独统计。测试台另见[定向行为检查](test_repair_behavior.md)。原件批次单独用原驱动运行，保留未解决状态，不能把两份清单串接计算通过率。
+`verify` 逐项对照映射记录、独立检查与本轮清单的 ID、主文件和依赖，检查空标签以及正向回读和可见输出反相检测标志。缺失记录、错配、重复、未通过或未反相都导致失败。Verilator 必须退出为零、模块列表非空且全部警告分类计数为空。历史报告缺失 modules 或 warnings 字段时不能作为严格检查结果。测试台另见[定向行为检查](test_repair_behavior.md)。原件批次单独用原驱动运行，保留未解决状态，不能把两份清单串接计算通过率。
+
+## 可复核的编译单元
+
+`module_files(row)` 只适用于本批按行声明、在行首结束的 SystemVerilog 模块。每个候选在 `results/rattle/repairs/dataset/modules/U编号/` 独占一个目录。模块名来自声明，按 endmodule 所在行切分，开头注释和文件尾字节均保留。声明与结束符数量不符、重名、符号链接、输入哈希异常或回拼失败即中止。输出已经存在时只允许原地更新独立普通文件。该函数不会在原数据集写入。
+
+同一来源的模块按声明顺序回拼并与未拆分副本逐字节比较。主文件和每个配套文件单独执行这一检查。传给 Verilator 的文件列表顺序记录在 lint.jsonl 的 modules 字段。不得仅编译顶层、删除未引用的模块或为临时文件名增加例外。当前 149 项包含 245 个模块文件实例。未来遇到跨文件宏作用域或不同的模块排版时需要重新检查切分条件。
+
+严格检查失败时保留 mapped.jsonl 和 behavior.jsonl 的独立结果。只要一条警告仍在，最后的 --verify 都返回非零。复测前要先准备输入并重新生成独立检查和映射结果。

@@ -103,8 +103,42 @@ def write(name, data):
     (ROOT / name).write_text("".join(json.dumps(r) + "\n" for r in data), encoding="utf-8")
 
 
+def module_files(row):
+    """Preserve the bytes and order of this corpus's line-delimited modules."""
+    dest = DATA / "modules" / row["origin"]["tag"]
+    if dest.resolve() != dest:
+        raise ValueError(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for source in [row["file"], *row.get("support", [])]:
+        content = (DATA / source).read_bytes()
+        names = re.findall(rb"(?m)^[ \t]*module\s+([A-Za-z_]\w*)", content)
+        ends = [m.end() for m in re.finditer(rb"(?m)^[ \t]*endmodule\b[^\n]*\n?", content)]
+        if not names or len(names) != len(ends) or digest(content) != Path(source).stem:
+            raise ValueError(source)
+        ends[-1] = len(content)
+        parts = []
+        start = 0
+        for name, end in zip(names, ends):
+            path = dest / (name.decode("ascii") + ".sv")
+            if (path in paths or path.is_symlink() or
+                    (path.exists() and (path.samefile(DATA / source) or path.stat().st_nlink != 1))):
+                raise ValueError(path)
+            part = content[start:end]
+            if not path.exists() or path.read_bytes() != part:
+                path.write_bytes(part)
+            parts.append(path.read_bytes())
+            paths.append(path)
+            start = end
+        if b"".join(parts) != content:
+            raise ValueError(source)
+    return [str(path) for path in paths]
+
+
 def independent(row, tool):
-    r = audit.audit(row, tool)
+    paths = module_files(row)
+    r = audit.audit(row, tool, module_files=paths)
+    r["modules"] = [Path(p).name for p in paths]
     # Keep both results when the default Verilog parser rejects an unpacked port.
     if row["origin"]["tag"] in ("U100", "U105"):
         with tempfile.TemporaryDirectory(dir=ROOT) as dirname:
@@ -132,13 +166,13 @@ def verify(units):
         checks = lint[row["id"]]
         if checks["file"] != row["file"] or checks["support"] != row.get("support", []):
             raise ValueError("stale independent checks")
-        feedback = checks["verilator"]["warnings"].get("UNOPTFLAT", 0)
+        warnings = checks["verilator"]["warnings"]
         independent_ok = (checks["iverilog"]["rc"] == checks["verilator"]["rc"] == 0
-                          and feedback == 0
+                          and checks["modules"] and not warnings
                           and checks.get("slang", checks["yosys"])["rc"] == 0)
         if not (independent_ok and r["verified"] and r["detected"] and r["inverted_port"]):
             failures += 1
-            print("> ERR: [repair]", row["origin"]["tag"], f"UNOPTFLAT={feedback}", r["diagnostic"])
+            print("> ERR: [repair]", row["origin"]["tag"], warnings, r["diagnostic"])
     print(f"> INFO: [repair] passed {len(units) - failures}/{len(units)}")
     return failures != 0
 

@@ -380,18 +380,23 @@ GF = """
 AXIS = """
     reg rst, i_block_fifo_rdy, i_axi_ready;
     reg [24:0] i_block_fifo_data;
+    reg [23:0] i_block_fifo_size;
     wire o_block_fifo_act, o_block_fifo_stb, o_axi_valid, o_axi_last;
     wire [23:0] o_axi_data;
     wire [3:0] o_axi_user;
-    ping_pong_fifo_2_axi_stream dut(.i_axi_clk(clk), .i_block_fifo_size(24'd1),
+    ping_pong_fifo_2_axi_stream dut(.i_axi_clk(clk),
                                     .i_axi_user(4'h9), .*);
     initial begin
         rst = 1;
         i_axi_ready = 0;
         i_block_fifo_rdy = 1;
+        i_block_fifo_size = 0;
         tick;
         check(!o_axi_valid && !o_block_fifo_act && !o_block_fifo_stb);
         rst = 0;
+        tick;
+        check(!o_axi_valid && !o_block_fifo_act && !o_block_fifo_stb);
+        i_block_fifo_size = 1;
         i_block_fifo_data = 25'h1abcdef;
         tick;
         i_block_fifo_data = 0;
@@ -505,6 +510,15 @@ MSHR = """
         tick;
         check(allocate_pending && allocate_id == 29 && allocate_previd == 6);
         check(!allocate_ready);
+        allocate_valid = 0;
+        finalize_valid = 1;
+        finalize_id = 29;
+        tick;
+        finalize_valid = 0;
+        repeat (2) tick;
+        allocate_valid = 1;
+        tick;
+        check(allocate_pending && allocate_id == 29 && allocate_previd == 6);
     end
 """
 
@@ -526,9 +540,10 @@ AXI = """
     reg [31:0] divisor;
     wire [63:0] computed;
     dsp_block probe(dut.clk, reset_in, 32'hffffffff, divisor, 32'd3, opcode, 1'b1, computed);
+    reg [1:0] burst;
     axi_alu dut(.axi_clk_in(clk), .fast_clk_in(fast), .axi_awaddr_i(address),
-        .axi_awsize_i(3'd2), .axi_awburst_i(2'd1), .axi_wstrb_i(4'hf), .axi_araddr_i(address),
-        .axi_arsize_i(3'd2), .axi_arburst_i(2'd1), .*);
+        .axi_awsize_i(3'd2), .axi_awburst_i(burst), .axi_wstrb_i(4'hf), .axi_araddr_i(address),
+        .axi_arsize_i(3'd2), .axi_arburst_i(burst), .*);
     // Exercise the selected clock with unequal periods, including overlapping high phases.
     task probe_clock(input fast_selected);
         integer cycle;
@@ -578,16 +593,17 @@ AXI = """
         reset_in = 0;
         tick;
         probe_clock(0);
-        for (i = 0; i < 4; i = i+1) begin
-            address = i < 2 ? 0 : 16;
-            axi_awlen_i = i == 1;
-            axi_arlen_i = i == 1;
+        for (i = 0; i < 5; i = i+1) begin
+            address = (i == 2 || i == 3) ? 16 : 0;
+            burst = i == 4 ? 0 : 1;
+            axi_awlen_i = i == 1 || i == 4;
+            axi_arlen_i = axi_awlen_i;
             axi_awvalid_i = 1;
             axi_wvalid_i = 1;
             count = 0;
             for (j = 0; j < 20 && (axi_awvalid_i || axi_wvalid_i); j = j+1) begin
                 axi_wlast_i = count == axi_awlen_i;
-                axi_wdata_i = i < 2 ? 32'ha1230bcd + i + count : (i == 2);
+                axi_wdata_i = i == 4 ? 32'h41 + count : i < 2 ? 32'ha1230bcd + i + count : (i == 2);
                 #1;
                 if (axi_awvalid_i && axi_awready_o) axi_awvalid_i <= 0;
                 if (axi_wvalid_i && axi_wready_o) begin
@@ -604,7 +620,7 @@ AXI = """
             axi_bready_i = 1;
             tick;
             axi_bready_i = 0;
-            if (i >= 2) probe_clock(i == 2);
+            if (i == 2 || i == 3) probe_clock(i == 2);
             axi_arvalid_i = 1;
             for (j = 0; j < 16 && axi_arready_o !== 1; j = j+1) tick;
             check(axi_arready_o);
@@ -614,7 +630,7 @@ AXI = """
                 for (j = 0; j < 16 && axi_rvalid_o !== 1; j = j+1) tick;
                 repeat (2) begin
                     check(axi_rvalid_o && axi_rresp_o == 0 && axi_rlast_o == (count == axi_arlen_i));
-                    check(axi_rdata_o == (i < 2 ? 32'ha1230bcd + i + count : (i == 2)));
+                    check(axi_rdata_o == (i == 4 ? 32'h42 : i < 2 ? 32'ha1230bcd + i + count : (i == 2)));
                     tick;
                 end
                 axi_rready_i = 1;
@@ -1079,17 +1095,63 @@ PRICE = """
     end
 """
 BRIDGE = """
-    reg rst_i;
-    wire [31:0] hwdata;
-    wishbone_to_ahb_bridge dut(.clk_i(clk), .rst_i(rst_i), .cyc_i(1'b1), .stb_i(1'b1), .we_i(1'b1),
-        .sel_i(4'b0011), .addr_i(32'd0), .data_i(32'hfa4720bc), .hclk(clk), .hreset_n(rst_i),
-        .hrdata(32'd0), .hresp(2'd0), .hready(1'b0), .hwdata(hwdata));
+    reg rst_i, hreset_n, hclk, hready, cyc_i, we_i;
+    reg [3:0] sel_i;
+    reg [31:0] addr_i;
+    reg [1:0] hresp;
+    wire [31:0] hwdata, haddr, data_o;
+    wire [1:0] htrans;
+    wire ack_o;
+    wishbone_to_ahb_bridge dut(.clk_i(clk), .stb_i(cyc_i), .data_i(32'hfa4720bc),
+        .hrdata(32'h12345678), .rst_i(rst_i), .cyc_i(cyc_i), .we_i(we_i), .addr_i(addr_i),
+        .sel_i(sel_i), .hclk(hclk), .hreset_n(hreset_n), .hresp(hresp), .hready(hready),
+        .hwdata(hwdata), .haddr(haddr), .htrans(htrans), .data_o(data_o), .ack_o(ack_o));
+    task bus_tick;
+        begin
+            #1 hclk = 1;
+            #1 hclk = 0;
+            #1;
+        end
+    endtask
     initial begin
+        hclk = 0;
         rst_i = 0;
+        hreset_n = 0;
+        hready = 0;
+        cyc_i = 0;
         tick;
+        bus_tick;
         rst_i = 1;
-        repeat (3) tick;
-        check(hwdata == 32'h20bc);
+        hreset_n = 1;
+        for (i = 0; i < 3; i = i+1) begin
+            we_i = i == 0;
+            cyc_i = 1;
+            addr_i = i == 0 ? 0 : 32'h103;
+            sel_i = i == 0 ? 4'b0011 : 4'b1000;
+            hresp = i == 2 ? 1 : 0;
+            repeat (3) tick;
+            check(!ack_o && htrans == 0);
+            if (i == 0) check(hwdata == 32'h20bc);
+            repeat (4) bus_tick;
+            check(htrans == 2 && haddr == addr_i);
+            hready = 1;
+            bus_tick;
+            hready = 0;
+            tick;
+            check(!ack_o);
+            hready = 1;
+            bus_tick;
+            hready = 0;
+            repeat (3) tick;
+            check(ack_o == (i != 2));
+            if (i == 1) check(data_o == 32'h12000000);
+            cyc_i = 0;
+            tick;
+            check(!ack_o);
+        end
+        hreset_n = 0;
+        #1;
+        check(!ack_o && htrans == 0);
     end
 """
 
@@ -1237,7 +1299,7 @@ CACHE = """
         if (ram512_d0_we) d0[ram512_d0_addr] <= memory(io_mem_addr);
         if (ram512_d1_we) d1[ram512_d1_addr] <= memory(io_mem_addr);
     end
-    task fetch(input [16:0] addr, input miss);
+    task fetch(input [17:0] addr, input miss);
         integer phase;
         reg [16:0] wanted;
         reg [15:0] first, second;
@@ -1284,6 +1346,8 @@ CACHE = """
         rst = 0;
         fetch(17'h256a,1);
         fetch(17'h256a,0);
+        fetch(18'h2256a,1);
+        fetch(18'h2256a,0);
         fetch(17'h1256a,1);
         fetch(17'h256a,1);
         fetch(17'h03ff,1);
@@ -1332,10 +1396,33 @@ def benches():
         .interrupt_requests(interrupt_requests), .interrupt_service(interrupt_service),
         .cpu_ack(1'b0), .cpu_interrupt(cpu_interrupt), .priority_map_update(1'b0),
         .vector_table_update(1'b0), .interrupt_mask_update(1'b0));""")
-    apb_irq = IRQ.replace("CONTROLLER", """interrupt_controller_apb dut(.clk(clk), .rst_n(rst_n),
+    apb_irq = IRQ.replace("CONTROLLER", """reg pclk, pwrite;
+    reg [31:0] pwdata;
+    wire [31:0] prdata;
+    wire pready;
+    interrupt_controller_apb dut(.clk(clk), .rst_n(rst_n),
         .interrupt_requests(interrupt_requests), .interrupt_service(interrupt_service),
-        .cpu_ack(1'b0), .cpu_interrupt(cpu_interrupt), .pclk(clk), .presetn(rst_n),
-        .psel(1'b0), .penable(1'b0), .pwrite(1'b0), .paddr(8'd0), .pwdata(32'd0));""")
+        .cpu_ack(1'b0), .cpu_interrupt(cpu_interrupt), .pclk(pclk), .presetn(rst_n),
+        .psel(1'b1), .penable(1'b1), .pwrite(pwrite), .paddr(8'd0),
+        .pwdata(pwdata), .prdata(prdata), .pready(pready));""")
+    apb_irq = apb_irq.replace("interrupt_requests = 4;", """pclk = 0;
+        pwrite = 1;
+        pwdata = 32'h0000ab02;
+        #1 pclk = 1;
+        #1 pclk = 0;
+        pwrite = 0;
+        #1;
+        check(pready && prdata == 32'h0000ab02);
+        // An invalid eight-bit address must not alias the low two index bits.
+        pwrite = 1;
+        pwdata = 32'h0000ff06;
+        #1 pclk = 1;
+        #1 pclk = 0;
+        pwdata = 2;
+        pwrite = 0;
+        #1;
+        check(prdata == 32'h0000ab02);
+        interrupt_requests = 4;""")
     frame = IR.replace("VALID_PIN", "ir_frame_valid").replace("DATA_PINS", ".ir_frame_out(received)")
     frame = frame.replace("SCALE", "1").replace("EXPECTED", "frame")
     mapped = IR.replace("VALID_PIN", "ir_output_valid").replace("SCALE", "10")

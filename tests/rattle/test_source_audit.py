@@ -30,10 +30,11 @@ def check(command, work):
         # Count before truncating the human-readable excerpt.
         result["warnings"] = dict(Counter(
             match[1] for line in lines if (match := re.match(r"%Warning-([A-Z0-9_]+):", line))))
+        result["diagnostics"] = [line for line in lines if line.startswith(("%Warning", "%Error"))]
     return result
 
 
-def audit(row, yosys):
+def audit(row, yosys, *, module_files=None):
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
         work = Path(directory)
         files = []
@@ -47,10 +48,15 @@ def audit(row, yosys):
             (work / local).write_bytes(content)
             files.append(local)
         job = "read_verilog -sv " + " ".join(files) + "; hierarchy -check -auto-top; proc; opt_clean; check -assert"
+        verilator = ["verilator", "--lint-only", "-Wall"]
+        if module_files is None:
+            verilator.extend(["-Wno-fatal", *files])
+        else:
+            verilator.extend(module_files)
         return {
             "id": row["id"], "file": row["file"], "support": row.get("support", []),
             "iverilog": check(["iverilog", "-g2012", "-tnull", *files], work),
-            "verilator": check(["verilator", "--lint-only", "-Wall", "-Wno-fatal", *files], work),
+            "verilator": check(verilator, work),
             "yosys": check([yosys, "-Q", "-q", "-p", job], work),
         }
 
