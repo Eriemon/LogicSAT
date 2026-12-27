@@ -162,6 +162,24 @@ fn simulate(ops: &[Op], root: Lit, leaves: &[Lit]) -> Res<u16> {
     Ok(if root < 0 { !bits } else { bits })
 }
 
+// Internal IDs are positive literals. Format the separator, prefix and
+// decimal index together without a formatting call for every LUT pin.
+fn write_node(out: &mut impl Write, id: Lit) -> io::Result<()> {
+    let mut buf = [0u8; 12];
+    let mut pos = buf.len();
+    let mut n = id as u32;
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    buf[pos - 2..pos].copy_from_slice(b" n");
+    out.write_all(&buf[pos - 2..])
+}
+
 fn emit(b: &Boundary, top: &str) -> Res<()> {
     let _span = crate::general::profile::start(crate::general::profile::Stage::BlifWrite);
     let names: HashMap<_, _> = b.inputs.iter().map(|(n, &k)| (k, n)).collect();
@@ -219,10 +237,11 @@ fn emit(b: &Boundary, top: &str) -> Res<()> {
                 if matches!(b.ops[l as usize], Op::Input) {
                     write!(out, " {}", names[&l])?;
                 } else {
-                    write!(out, " n{l}")?;
+                    write_node(&mut out, l)?;
                 }
             }
-            writeln!(out, " n{id}")?;
+            write_node(&mut out, id)?;
+            out.write_all(b"\n")?;
             let mut bits = simulate(&b.ops, id, pins).map_err(io::Error::other)?;
             let bytes = if width == 0 { 2 } else { width + 3 };
             while bits != 0 {

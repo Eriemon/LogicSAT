@@ -286,6 +286,35 @@ fn source_record(exe: &Path, row: &Value) -> Value {
     out
 }
 
+// When the caller has provided one Linux CPU per worker, keep the worker
+// and its successive children together. Never widen the inherited CPU set.
+#[cfg(target_os = "linux")]
+fn pin_worker(index: usize, jobs: usize) {
+    type Mask = [usize; 1024 / usize::BITS as usize];
+    unsafe extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut Mask) -> i32;
+        fn sched_setaffinity(pid: i32, size: usize, mask: *const Mask) -> i32;
+    }
+    let mut allowed: Mask = [0; 1024 / usize::BITS as usize];
+    let size = std::mem::size_of::<Mask>();
+    // SAFETY: pid zero selects only the calling thread. Both calls use
+    // aligned, live buffers of exactly the supplied length.
+    if jobs <= 1 || unsafe { sched_getaffinity(0, size, &mut allowed) } != 0 {
+        return;
+    }
+    if allowed.iter().map(|w| w.count_ones() as usize).sum::<usize>() != jobs {
+        return;
+    }
+    let bits = usize::BITS as usize;
+    let mut cpus = (0..1024).filter(|&cpu| allowed[cpu / bits] & (1 << (cpu % bits)) != 0);
+    if let Some(cpu) = cpus.nth(index) {
+        let mut single: Mask = [0; 1024 / usize::BITS as usize];
+        single[cpu / bits] = 1 << (cpu % bits);
+        // A denied affinity change leaves the ordinary scheduler in charge.
+        unsafe { sched_setaffinity(0, size, &single) };
+    }
+}
+
 fn run() -> Result<bool> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -385,19 +414,24 @@ fn run() -> Result<bool> {
         .map(|_| [std::sync::OnceLock::new(), std::sync::OnceLock::new()])
         .collect();
     std::thread::scope(|scope| {
-        for _ in 0..jobs.min(work.len()) {
-            scope.spawn(|| loop {
-                let next = cursor.fetch_add(1, Ordering::Relaxed);
-                let Some(&(i, secondary, _)) = work.get(next) else {
-                    break;
-                };
-                let row = if secondary { &selected[i]["mapping"] } else { &selected[i] };
-                let result = if sources {
-                    Ok(source_record(&exe, row))
-                } else {
-                    sample(&exe, row).map_err(|e| format!("{}: {e}", row["id"]))
-                };
-                results[i][usize::from(secondary)].set(result).unwrap();
+        for worker in 0..jobs.min(work.len()) {
+            let (cursor, work, selected, exe, results) = (&cursor, &work, &selected, &exe, &results);
+            scope.spawn(move || {
+                #[cfg(target_os = "linux")]
+                pin_worker(worker, jobs.min(work.len()));
+                loop {
+                    let next = cursor.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(i, secondary, _)) = work.get(next) else {
+                        break;
+                    };
+                    let row = if secondary { &selected[i]["mapping"] } else { &selected[i] };
+                    let result = if sources {
+                        Ok(source_record(exe, row))
+                    } else {
+                        sample(exe, row).map_err(|e| format!("{}: {e}", row["id"]))
+                    };
+                    results[i][usize::from(secondary)].set(result).unwrap();
+                }
             });
         }
     });

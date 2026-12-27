@@ -307,7 +307,20 @@ def _temporary(group):
     """Expand one test population into a private, process-lifetime directory."""
     if group not in ("original", "repairs"):
         raise ValueError(group)
-    owner = tempfile.TemporaryDirectory(prefix="logicsat-" + group + "-")
+    prefix = "logicsat-" + group + "-"
+    owner = None
+    # The command adapter creates thousands of short-lived inputs. Keep
+    # explicit temp-directory choices and allow for block rounding and metadata.
+    if (sys.platform == "linux" and __name__ == "__main__"
+            and not any(os.environ.get(k) for k in ("TMPDIR", "TEMP", "TMP"))):
+        try:
+            space = os.statvfs("/dev/shm")
+            if space.f_bavail * space.f_frsize >= 4 * OUTPUT.stat().st_size and space.f_favail >= 4096:
+                owner = tempfile.TemporaryDirectory(prefix=prefix, dir="/dev/shm")
+        except OSError:
+            pass
+    if owner is None:
+        owner = tempfile.TemporaryDirectory(prefix=prefix)
     dest = Path(owner.name)
     (dest / "files").mkdir()
     doc = json.loads(OUTPUT.read_bytes())

@@ -73,7 +73,7 @@ pub struct Module {
 }
 
 fn uncomment(text: &str) -> Res<String> {
-    let mut out = String::new();
+    let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
         if rest.starts_with("//") {
@@ -102,9 +102,12 @@ fn uncomment(text: &str) -> Res<String> {
             }
             out.push(' ');
         } else {
-            let c = rest.chars().next().unwrap();
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
+            // Both possible delimiters are ASCII, so the split is a UTF-8
+            // boundary. Consume at least one byte for an ordinary '/' or '('.
+            let end = rest.as_bytes().iter().position(|&b| b == b'/' || b == b'(')
+                .map_or(rest.len(), |pos| pos.max(1));
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
         }
     }
     Ok(out)
@@ -158,13 +161,17 @@ fn lex(text: &str) -> Res<Vec<String>> {
         } else if first == b'\\' {
             s.bytes().take_while(|ch| !ch.is_ascii_whitespace()).count()
         } else {
-            [
-                "===", "!==", "<<<", ">>>", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+:",
-                "-:", "~&", "~|", "^~", "~^", "++", "--", "**",
-            ]
-            .iter()
-            .find(|t| s.starts_with(**t))
-            .map_or(1, |t| t.len())
+            match s.as_bytes() {
+                [b'=' | b'!', b'=', b'=', ..] | [b'<', b'<', b'<', ..]
+                | [b'>', b'>', b'>', ..] => 3,
+                [b'<' | b'>' | b'=' | b'!', b'=', ..]
+                | [b'<', b'<', ..] | [b'>', b'>', ..]
+                | [b'&', b'&', ..] | [b'|', b'|', ..]
+                | [b'+' | b'-', b':', ..] | [b'~', b'&' | b'|' | b'^', ..]
+                | [b'^', b'~', ..] | [b'+', b'+', ..] | [b'-', b'-', ..]
+                | [b'*', b'*', ..] => 2,
+                _ => 1,
+            }
         };
         let mut end = n;
         if s[..n].contains('\'') {
@@ -202,12 +209,11 @@ pub(crate) fn unit(
     }
     let mut output = vec![];
     let mut enabled = vec![true];
-    for line in uncomment(src)?
-        .replace("\\\r\n", " ")
-        .replace("\\\n", " ")
-        .lines()
-        .map(str::trim)
-    {
+    let mut text = uncomment(src)?;
+    if text.contains('\\') {
+        text = text.replace("\\\r\n", " ").replace("\\\n", " ");
+    }
+    for line in text.lines().map(str::trim) {
         let mut fields = line.split_whitespace();
         let Some(key) = fields.next() else { continue };
         let active = *enabled.last().unwrap();
