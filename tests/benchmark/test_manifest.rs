@@ -17,17 +17,20 @@ fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| format!("missing {key}").into())
 }
 
-fn artifact(path: &str) -> Result<()> {
+fn artifact(path: &str) -> Result<u64> {
     let name = path.strip_prefix("files/").ok_or("input outside files/")?;
     let (digest, kind) = name.split_once('.').ok_or("invalid asset")?;
     if digest.len() != 64
         || !digest.bytes().all(|b| b.is_ascii_hexdigit())
         || !matches!(kind, "v" | "sv" | "cnf" | "drup" | "lrat")
-        || !Path::new(path).symlink_metadata()?.file_type().is_file()
     {
         return Err(format!("invalid asset: {name}").into());
     }
-    Ok(())
+    let meta = Path::new(path).symlink_metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(format!("invalid asset: {name}").into());
+    }
+    Ok(meta.len())
 }
 
 // Compare a materialized BLIF stream twice in fresh processes. In the
@@ -77,9 +80,16 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
         "unknown"
     };
     let bytes = net.len();
-    let mut offset = 0;
+    // Both exporters put internal LUTs before the output drivers. Skip
+    // their covers in one search, starting after the .outputs declaration.
+    // Still parse the candidate line and verify the actual output name.
+    let mut offset = net
+        .find("\n.names ")
+        .and_then(|start| net[start..].find(" o_").map(|at| start + at))
+        .and_then(|at| net[..at].rfind('\n'))
+        .map_or(0, |pos| pos + 1);
     let mut target = None;
-    for line in net.split_inclusive('\n') {
+    for line in net[offset..].split_inclusive('\n') {
         offset += line.len();
         if line.starts_with(".names ") {
             let name = line.split_whitespace().last().ok_or("missing output")?;
@@ -221,19 +231,21 @@ fn sample(exe: &Path, row: &Value) -> Result<Value> {
     )
 }
 
-fn record(exe: &Path, row: &Value) -> Result<Value> {
-    let mut result = sample(exe, row)?;
-    if let Some(secondary) = row.get("mapping") {
-        if field(secondary, "task")? != "blif" || field(secondary, "id")? != field(row, "id")? {
-            return Err("invalid secondary mapping".into());
+// Rank by work visible in the inputs. Never use outcomes, IDs or prior timings.
+fn input_size(row: &Value) -> Result<u64> {
+    let mut bytes = 0u64;
+    for arg in row["argv"].as_array().ok_or("missing arguments")? {
+        let token = arg.as_str().ok_or("non-string argument")?;
+        let name = if let Some(header) = token.strip_prefix("-I=") {
+            header.split_once('=').ok_or("invalid header")?.1
+        } else {
+            token
+        };
+        if name.starts_with("files/") {
+            bytes = bytes.saturating_add(artifact(name)?);
         }
-        let check = sample(exe, secondary)?;
-        if check["matches"] != true {
-            result["matches"] = json!(false);
-        }
-        result["mapping"] = check;
     }
-    Ok(result)
+    Ok(bytes)
 }
 
 // No reference labels exist for these sources. Keep map consistency and
@@ -308,6 +320,7 @@ fn run() -> Result<bool> {
         return Err("jobs outside 1..64".into());
     }
     let mut selected = vec![];
+    let mut work = vec![];
     let mut counts = [0usize; 3];
     let mut keys = BTreeSet::new();
     for line in BufReader::new(File::open("manifest.jsonl")?).lines() {
@@ -316,9 +329,10 @@ fn run() -> Result<bool> {
         if !keys.insert(id.to_string()) {
             return Err(format!("duplicate id {id}").into());
         }
+        let mut bytes = 0u64;
         if field(&row, "task")? == "source" {
             let primary = field(&row, "file")?;
-            artifact(primary)?;
+            bytes = artifact(primary)?;
             if let Some(files) = row.get("support") {
                 let mut seen = BTreeSet::from([primary]);
                 for path in files.as_array().ok_or("support must be an array")? {
@@ -326,7 +340,7 @@ fn run() -> Result<bool> {
                     if !seen.insert(name) || !name.ends_with(".sv") && !name.ends_with(".v") {
                         return Err(format!("invalid or duplicate RTL dependency for {id}").into());
                     }
-                    artifact(name)?;
+                    bytes = bytes.saturating_add(artifact(name)?);
                 }
             }
             if !row["expect"].is_null() || !row["argv"].as_array().is_some_and(Vec::is_empty) {
@@ -346,33 +360,56 @@ fn run() -> Result<bool> {
             continue;
         }
         if !comb || (row["task"] == "equiv" && row["origin"]["kind"] == "comb") {
+            let i = selected.len();
+            if jobs > 1 && !sources {
+                bytes = input_size(&row)?;
+            }
+            work.push((i, false, bytes));
+            if let Some(mapping) = row.get("mapping").filter(|_| !sources) {
+                if field(mapping, "task")? != "blif" || field(mapping, "id")? != id {
+                    return Err("invalid secondary mapping".into());
+                }
+                let size = if jobs > 1 { input_size(mapping)? } else { 0 };
+                work.push((i, true, size));
+            }
             selected.push(row);
         }
     }
-    // Each process gets exactly one task. Keep the receipt order stable
-    // even if one long-running query finishes after dozens of shorter ones.
+    // Mapping has its own RTL inputs, independent of the primary proof.
+    // Only the final verdict depends on both. Preserve CLI order for one job.
+    if jobs > 1 {
+        work.sort_by_key(|&(_, _, bytes)| std::cmp::Reverse(bytes));
+    }
     let cursor = AtomicUsize::new(0);
     let results: Vec<_> = (0..selected.len())
-        .map(|_| std::sync::OnceLock::new())
+        .map(|_| [std::sync::OnceLock::new(), std::sync::OnceLock::new()])
         .collect();
     std::thread::scope(|scope| {
-        for _ in 0..jobs.min(selected.len()) {
+        for _ in 0..jobs.min(work.len()) {
             scope.spawn(|| loop {
-                let i = cursor.fetch_add(1, Ordering::Relaxed);
-                let Some(row) = selected.get(i) else {
+                let next = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&(i, secondary, _)) = work.get(next) else {
                     break;
                 };
+                let row = if secondary { &selected[i]["mapping"] } else { &selected[i] };
                 let result = if sources {
                     Ok(source_record(&exe, row))
                 } else {
-                    record(&exe, row).map_err(|e| format!("{}: {e}", row["id"]))
+                    sample(&exe, row).map_err(|e| format!("{}: {e}", row["id"]))
                 };
-                results[i].set(result).unwrap();
+                results[i][usize::from(secondary)].set(result).unwrap();
             });
         }
     });
-    for slot in results {
-        let result = slot.into_inner().ok_or("missing worker result")??;
+    for (row, [primary, secondary]) in selected.iter().zip(results) {
+        let mut result = primary.into_inner().ok_or("missing worker result")??;
+        if !sources && row.get("mapping").is_some() {
+            let check = secondary.into_inner().ok_or("missing mapping result")??;
+            if check["matches"] != true {
+                result["matches"] = json!(false);
+            }
+            result["mapping"] = check;
+        }
         if result[if sources { "verified" } else { "matches" }] == true {
             counts[0] += 1;
         } else {

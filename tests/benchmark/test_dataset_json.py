@@ -312,6 +312,7 @@ def _temporary(group):
     (dest / "files").mkdir()
     doc = json.loads(OUTPUT.read_bytes())
     seen = set()
+    written = set()
     originals = {r["id"]: r for r in doc["original"]} if group == "repairs" else {}
     with (dest / "manifest.jsonl").open("x", encoding="utf-8", newline="\n") as stream:
         for record in doc[group]:
@@ -323,9 +324,12 @@ def _temporary(group):
                 raise ValueError(row["id"])
             seen.add(row["id"])
             for key, raw in data.items():
-                path = dest / key
-                if not path.exists():
-                    path.write_bytes(raw)
+                if key not in written:
+                    # The per-run directory is private and starts empty.
+                    # Key generation already hashed the complete payload.
+                    with open(dest / key, "xb") as source:
+                        source.write(raw)
+                    written.add(key)
             print(json.dumps(row, ensure_ascii=False), file=stream)
     if len(seen) != (1842 if group == "original" else 149):
         raise ValueError("incomplete group")

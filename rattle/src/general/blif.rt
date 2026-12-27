@@ -47,7 +47,7 @@ fn boundary(f: &Logic, d: &Design) -> Res<Boundary> {
     for (n, w) in &state {
         pin(&mut inputs, "q", n, w)?;
     }
-    let fr = d.frame(f, &input, &state)?;
+    let (fr, pre) = d.boundary_frame(f, &input, &state)?;
     if !fr.checks.is_empty() || !fr.assumes.is_empty() || !fr.domain.is_empty() {
         return Err("BLIF mapping requires unconditional design logic".into());
     }
@@ -81,7 +81,7 @@ fn boundary(f: &Logic, d: &Design) -> Res<Boundary> {
         }
     }
     if d.edge.is_some() {
-        for (i, reaction) in d.reactions(f, &input, &state)?.iter().enumerate() {
+        for (i, reaction) in d.boundary_reactions(f, &input, &state, pre)?.iter().enumerate() {
             for (n, w) in reaction {
                 observe(&format!("e{i}"), n, w)?;
             }
@@ -103,7 +103,7 @@ fn boundary(f: &Logic, d: &Design) -> Res<Boundary> {
     Ok(Boundary {
         inputs,
         outputs,
-        ops: f.snapshot().0,
+        ops: f.operations().to_vec(),
         validity,
         class,
     })
@@ -202,7 +202,7 @@ fn emit(b: &Boundary, top: &str) -> Res<()> {
             line[end + 1] = b'\n';
         }
     }
-    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut out = io::BufWriter::with_capacity(if cells.len() > 1024 { 65536 } else { 8192 }, io::stdout().lock());
     let write_net = || -> io::Result<()> {
         writeln!(out, ".model {top}")?;
         for (kind, pins) in [("inputs", &b.inputs), ("outputs", &b.outputs)] {
@@ -660,14 +660,17 @@ pub fn run(args: &[String]) -> Res<bool> {
         emit(&b, top)?;
         Ok(true)
     } else {
-        let mut text = String::new();
-        io::stdin()
+        // The graph size gives a bounded allocation hint, not a trust
+        // boundary. Keep the independent stream limit and UTF-8 check.
+        let mut bytes = Vec::with_capacity((b.ops.len() * 24).clamp(8192, 64 * 1024 * 1024));
+        io::stdin().lock()
             .take(512 * 1024 * 1024 + 1)
-            .read_to_string(&mut text)
+            .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
-        if text.len() > 512 * 1024 * 1024 {
+        if bytes.len() > 512 * 1024 * 1024 {
             return Err("BLIF input limit".into());
         }
-        check(&f, &b, top, &text)
+        let text = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+        check(&f, &b, top, text)
     }
 }

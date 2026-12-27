@@ -795,14 +795,14 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
         let vars = fresh(f, &a.inputs);
         let state = fresh(f, &a.regs);
         let vars2 = translate(p, &vars);
-        let l = a.frame(f, &vars, &state)?;
-        let r = g.frame(f, &vars2, &state)?;
+        let (l, pre_left) = a.boundary_frame(f, &vars, &state)?;
+        let (r, pre_right) = g.boundary_frame(f, &vars2, &state)?;
         let mut bad = out(f, p, a, &l, Some(&r))?
             .into_iter()
             .map(|(_, v)| v)
             .collect::<Vec<_>>();
-        let left = a.reactions(f, &vars, &state)?;
-        let right = g.reactions(f, &vars2, &state)?;
+        let left = a.boundary_reactions(f, &vars, &state, pre_left)?;
+        let right = g.boundary_reactions(f, &vars2, &state, pre_right)?;
         if left.len() != right.len() {
             return Err("different event structure".into());
         }

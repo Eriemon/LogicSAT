@@ -1101,49 +1101,62 @@ impl Logic {
     }
 
     pub fn resolve(&self, links: &HashMap<Lit, Lit>) -> Result<Vec<Lit>, String> {
-        let ops = self.data.borrow().ops.clone();
-        let mut images = vec![0; ops.len()];
-        let mut active = vec![false; ops.len()];
-        images[1] = T;
-        for root in 2..ops.len() {
+        let n = self.operations().len();
+        let lower = self.synth[usize::from(self.gate.get())];
+        // Earlier gates cannot depend on a later placeholder in this
+        // append-only graph. Synthesized parity lowering needs a full walk.
+        let first = if lower { 2 } else {
+            links.keys().map(|&key| key as usize).min().unwrap_or(n).clamp(2, n)
+        };
+        let mut images = vec![0; n];
+        for (i, entry) in images[..first].iter_mut().enumerate() {
+            *entry = i as Lit;
+        }
+        let mut active = vec![false; n - first];
+        let mut work = Vec::new();
+        for root in first..n {
             if images[root] != 0 {
                 continue;
             }
-            let mut work = vec![(root, false)];
+            work.push((root, false));
             while let Some((i, exit)) = work.pop() {
                 if images[i] != 0 {
                     continue;
                 }
                 let alias = links.get(&(i as Lit)).copied();
-                if exit {
-                    let at = |l: Lit| images[l.unsigned_abs() as usize] * l.signum();
-                    let image = if let Some(v) = alias {
-                        at(v)
-                    } else {
-                        match ops[i] {
-                            Op::And(a, b) => self.and(at(a), at(b)),
-                            Op::Parity(a, b) => self.xor(at(a), at(b)),
-                            Op::Input => i as Lit,
-                        }
-                    };
-                    if image == 0 {
-                        return Err("unresolved combinational driver".into());
-                    }
-                    images[i] = image;
-                    active[i] = false;
-                } else {
-                    if active[i] {
+                let op = self.node(i as Lit);
+                if !exit {
+                    if active[i - first] {
                         return Err("cyclic combinational dependency".into());
                     }
-                    active[i] = true;
-                    work.push((i, true));
-                    if let Some(v) = alias {
-                        work.push((v.unsigned_abs() as usize, false));
-                    } else if let Op::And(a, b) | Op::Parity(a, b) = ops[i] {
-                        work.push((a.unsigned_abs() as usize, false));
-                        work.push((b.unsigned_abs() as usize, false));
+                    let (a, b) = match (alias, op) {
+                        (Some(v), _) => (v, T),
+                        (_, Op::And(a, b) | Op::Parity(a, b)) => (a, b),
+                        (_, Op::Input) => (T, T),
+                    };
+                    let a = a.unsigned_abs() as usize;
+                    let b = b.unsigned_abs() as usize;
+                    if a == 0 || a >= n || b == 0 || b >= n {
+                        return Err("unresolved combinational driver".into());
+                    }
+                    if images[a] == 0 || images[b] == 0 {
+                        active[i - first] = true;
+                        work.push((i, true));
+                        if images[a] == 0 { work.push((a, false)); }
+                        if images[b] == 0 { work.push((b, false)); }
+                        continue;
                     }
                 }
+                let at = |l: Lit| images[l.unsigned_abs() as usize] * l.signum();
+                images[i] = match (alias, op) {
+                    (Some(v), _) => at(v),
+                    (_, Op::And(a, b) | Op::Parity(a, b))
+                        if !lower && at(a) == a && at(b) == b => i as Lit,
+                    (_, Op::And(a, b)) => self.and(at(a), at(b)),
+                    (_, Op::Parity(a, b)) => self.xor(at(a), at(b)),
+                    (_, Op::Input) => i as Lit,
+                };
+                active[i - first] = false;
             }
         }
         Ok(images)
@@ -1155,6 +1168,10 @@ impl Logic {
                 d.observed.push(w.iter().map(|b| b.one).collect());
             }
         }
+    }
+    pub(crate) fn input_count(&self) -> usize {
+        let data = self.data.borrow();
+        data.ops.len() - data.intern.len() - 2
     }
     pub fn node(&self, id: Lit) -> Op {
         self.data.borrow().ops[id as usize]

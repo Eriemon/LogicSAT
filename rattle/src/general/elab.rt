@@ -384,6 +384,10 @@ pub struct Design<'a> {
     nesting: usize,
 }
 
+// A snapshot belongs to exactly one boundary and is consumed by its
+// reaction pass. Never keep it on Design or share it across queries.
+pub(crate) struct PreEvent(State, bool);
+
 pub struct Frame {
     pub signals: Signals,
     pub offsets: BTreeMap<String, (isize, isize)>,
@@ -2856,7 +2860,28 @@ impl<'a> Design<'a> {
     ) -> Res<Frame> {
         let _span = crate::general::profile::start(crate::general::profile::Stage::Frame);
         f.domains.borrow_mut().clear();
-        let mut s = self.combinational(f, input, state)?;
+        let s = self.combinational(f, input, state)?;
+        self.finish_frame(f, state, s, track_writes)
+    }
+
+    pub(crate) fn boundary_frame(
+        &self, f: &Logic, input: &Signals, state: &Signals,
+    ) -> Res<(Frame, Option<PreEvent>)> {
+        let _span = crate::general::profile::start(crate::general::profile::Stage::Frame);
+        f.domains.borrow_mut().clear();
+        let count = f.input_count();
+        let s = self.combinational(f, input, state)?;
+        // Re-evaluating formal or feedback inputs must still allocate fresh
+        // variables. Keep the original path for those and for X semantics.
+        let reuse = self.edge.is_some() && !f.undef && !f.inspect && f.operands.is_none()
+            && f.input_count() == count && f.domains.borrow().is_empty();
+        let pre = reuse.then(|| PreEvent(s.clone(), f.gate.get()));
+        Ok((self.finish_frame(f, state, s, false)?, pre))
+    }
+
+    fn finish_frame(
+        &self, f: &Logic, state: &Signals, mut s: State, track_writes: bool,
+    ) -> Res<Frame> {
         s.track_writes = track_writes;
         let direct_checks = s.assertions.len();
         let direct_assumes = s.assumptions.len();
@@ -2905,8 +2930,19 @@ impl<'a> Design<'a> {
     // Every process observes the same pre-event state. Compare its response
     // separately to avoid assigning a priority to unrelated clocks.
     pub fn reactions(&self, f: &Logic, input: &Signals, state: &Signals) -> Res<Vec<Signals>> {
+        self.boundary_reactions(f, input, state, None)
+    }
+
+    pub(crate) fn boundary_reactions(
+        &self, f: &Logic, input: &Signals, state: &Signals, pre: Option<PreEvent>,
+    ) -> Res<Vec<Signals>> {
         let _span = crate::general::profile::start(crate::general::profile::Stage::Frame);
-        let s = self.combinational(f, input, state)?;
+        let s = if let Some(PreEvent(s, gate)) = pre {
+            f.gate.set(gate);
+            s
+        } else {
+            self.combinational(f, input, state)?
+        };
         let ctx = Eval {
             circuit: f,
             design: self,
