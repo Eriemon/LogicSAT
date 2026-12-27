@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
+import sys
 
-DATA = Path("dataset").resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmark"))
+from test_dataset_json import inputs
+
+DATA = inputs()
 OUT = Path("results/rattle/sources").resolve()
 
 
@@ -63,9 +66,15 @@ def audit(row, yosys, *, module_files=None):
 
 def main():
     baseline = [json.loads(line) for line in (OUT / "baseline.jsonl").read_text().splitlines()]
-    failed = {r["id"]: r["file"] for r in baseline if not r["verified"]}
     items = [json.loads(line) for line in (DATA / "manifest.jsonl").read_text().splitlines()]
-    chosen = [row for row in items if row["id"] in failed]
+    originals = [r for r in items if r["task"] == "source"]
+    failed = {}
+    for row, old in zip(originals, baseline, strict=True):
+        if row["file"] != old["file"]:
+            raise ValueError("baseline order or content changed")
+        if not old["verified"]:
+            failed[row["id"]] = old["file"]
+    chosen = [row for row in originals if row["id"] in failed]
     if len(baseline) != 1145 or len(chosen) != 154 or len(failed) != 154:
         raise ValueError("unexpected source population")
     for row in chosen:

@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use LogicSAT, please cite this software and specify the version."
-title: "LogicSAT: RTL Equivalence Checking in Rust"
+title: "LogicSAT: RTL Equivalence Checking in Rust and Rattle"
 type: software
 authors:
   - family-names: "Liu"
@@ -11,7 +11,7 @@ authors:
     given-names: "He"
     email: "helix@seu.edu.cn"
     affiliation: "Southeast University"
-abstract: "LogicSAT is a standalone Rust tool for comparing RTL designs, checking properties, finding shortest bounded counterexamples and verifying SAT proofs."
+abstract: "LogicSAT is a standalone tool with Rust and Rattle implementations for comparing RTL designs, checking properties, finding shortest bounded counterexamples and verifying SAT proofs."
 keywords:
   - RTL
   - equivalence checking
@@ -19,8 +19,9 @@ keywords:
   - formal verification
   - FPGA
   - Rust
+  - Rattle
 repository-code: "https://github.com/Eriemon/LogicSAT.git"
 url: "https://github.com/Eriemon/LogicSAT"
-version: "1.0.0"
-date-released: 2026-12-25
+version: "1.1.0"
+date-released: 2026-12-27
 license: "Apache-2.0"

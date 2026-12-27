@@ -19,3 +19,7 @@ taskset -c 7 python3 -B tests/rattle/test_performance.py \
 ## 独立结果目录
 
 `main(target)` 允许 Python 调用者传入结果目录，以便保留历史三版计时。直接执行脚本仍默认写入结果树中的 targeted 目录。测试命令、样本数、预热、计时、超时和交叉复核规则完全相同。本轮在项目根目录调用，传入 Path("results/rattle/acceleration")。
+
+## 单文件输入
+
+sample、compare 和 main 共享 [inputs](../benchmark/test_dataset_json.md) 的临时输入目录。首次解码与生成文件在测时前完成，内部保留相对参数。公开测试的两份 RTL 使用绝对路径，不再假定工作目录上级就是项目根。原 343 分组的历史编号需按迁移时的清单顺序转成当前 LS 编号。

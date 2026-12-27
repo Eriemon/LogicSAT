@@ -8,8 +8,8 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ad4ee"></a>
-  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0"><img alt="LogicSAT v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-8ce85d"></a>
-  <img alt="Written in Rust" src="https://img.shields.io/badge/language-Rust-ffb85c">
+  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.1.0"><img alt="LogicSAT v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-8ce85d"></a>
+  <img alt="Written in Rust and Rattle" src="https://img.shields.io/badge/language-Rust%20%2B%20Rattle-ffb85c">
   <img alt="RTL equivalence checking" src="https://img.shields.io/badge/target-RTL%20equivalence-8ce85d">
 </p>
 
@@ -18,12 +18,13 @@
   输入相同，两份设计的输出会从哪一拍开始不同？
 </p>
 
-LogicSAT 是一款用 Rust 编写的开源 RTL 等价性验证工具。它可以证明两份设计在给定条件下等价，也可以找出让输出不同的输入序列，标出首次出现差异的信号，并导出波形供你逐拍查看。
+LogicSAT 是一款开源 RTL 等价性验证工具，提供 Rust 和 Rattle 两种独立实现。它可以证明两份设计在给定条件下等价，也可以找出让输出不同的输入序列，标出首次出现差异的信号，并导出波形供你逐拍查看。
 
 ## History
 
 | 版本 | 主要变化 |
 | --- | --- |
+| [**v1.1.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.1.0) | 新增 Linux x86-64 Rattle 实验版，优化组合等价证明、反例重放和网表核验。[完整说明](docs/release/v1.1.0.md) |
 | [**v1.0.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0) | 首次发布 Rust 单文件版。支持组合与时序等价检查、最短反例、波形导出和证明复核。[完整说明](docs/release/v1.0.0.md) |
 
 ## 演示
@@ -67,13 +68,14 @@ https://github.com/user-attachments/assets/3365f84a-5225-40d4-a42b-9d7651b8507b
 | --- | --- | --- |
 | Linux x86-64 | [logicsat-linux-x86_64-musl](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-linux-x86_64-musl) | 静态链接，优先考虑跨发行版使用 |
 | Linux x86-64 | [logicsat-linux-x86_64-gnu](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-linux-x86_64-gnu) | 静态 glibc 构建，适合 GNU/Linux 环境 |
+| Linux x86-64 | [logicsat-rattle-linux-x86_64](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-rattle-linux-x86_64) | Rattle 实验版，静态链接 |
 | Windows x64 | [logicsat-windows-x86_64.exe](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-windows-x86_64.exe) | 原生控制台程序，在 Wine 下验收 |
 
 单文件直接读取用户提供的 RTL。Linux 下载后需赋予可执行权限。可将程序改名为 `logicsat` 或 `logicsat.exe`。
 
 ## 从源码构建
 
-在仓库根目录使用近期的 Rust 工具链。Cargo 使用仓库内的锁文件。标准测试自带 RTL，无需私有数据。
+在仓库根目录使用近期的 Rust 工具链。Cargo 使用仓库内的锁文件。标准测试自带 RTL，无需私有数据。 Rattle 的构建命令见[独立说明](rattle/README.md)。
 
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml
@@ -83,16 +85,16 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 ## 性能对比
 
 <p align="center">
-  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
+  <img src="assets/readme/benchmark.png" width="100%" alt="LogicSAT-rust and LogicSAT-rattle compared with Yosys SAT and EQY on 396 checks with valid results from all four tools.">
 </p>
 
-选取仓库中的 4 组小型组合电路，每组先证明等价，再注入一处故障。三款工具的 8 项判定一致。图中加速比按各项耗时中位数的比值取几何平均，包含进程启动和 RTL 解析，仅适用于这组用例。[逐项数据与复现方法](docs/release/validation.md)
+发布前对比覆盖 506 对组合 RTL 和 8 项公开检查。四款工具均给出预期结果的 396 项中，Rattle 相对 Rust 的几何平均加速比为 1.52×。每类展示加速最高的一例，汇总使用全部 396 项。另 118 项超时或未通过验收，未计入加速比。[测量方法与范围](docs/rattle/comparison.md)
 
 ## 功能入口
 
 - **最短反例。** 保留全部输入和时序约束，用增量 SAT 查找最早的可见差异，列出信号名和两侧的值。可导出 VCD 和 WaveJSON。
 - **等价性证明。** 用 `equiv` 比较组合逻辑或检查指定帧数，用 `induct` 从复位起点证明状态关系。也可直接核对 RTL 与独立网表。
-- **单文件运行。** Linux musl 版为 6.63 MB。RTL 前端、SAT 求解和证明复核集成在程序中，可运行受支持的 Yosys SAT 脚本和 EQY 配置，无需另装这两种工具。
+- **单文件运行。** Linux 的 Rust musl 版为 6.63 MB，Rattle 版为 7.09 MB。RTL 前端、SAT 求解和证明复核集成在程序中，可运行受支持的 Yosys SAT 脚本和 EQY 配置，无需另装这两种工具。
 
 [命令行手册](rust/README.md)
 
@@ -108,7 +110,7 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 
 ## 目录与许可
 
-- [Rust](rust/) 是当前发布版。[Rattle](rattle/) 是独立的实验实现，已通过 [506 对组合 RTL 和 153 项命令行回归](docs/rattle/validation.md)。详见[路线图](docs/roadmap.md)。
+- [Rust](rust/) 是稳定实现。[Rattle](rattle/) 是独立的实验实现，已通过 [506 对组合 RTL 和 153 项命令行回归](docs/rattle/comparison.md)。详见[路线图](docs/roadmap.md)。
 - [测试目录](tests/) 提供公开回归、RTL 样例和独立基准驱动。[数据格式](dataset/README.md)公开，私有样本、参考设计和运行日志单独保存。
 - [文档索引](docs/README.md)包含技术说明、适用范围与[发布流程](docs/release/README.md)。
 
@@ -132,9 +134,9 @@ Jiyuan Liu、He Li · Southeast University（东南大学）· HIQC（Heterogene
 ```bibtex
 @software{liu_2026_logicsat,
   author  = {Liu, Jiyuan and Li, He},
-  title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust}},
+  title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust} and {Rattle}},
   year    = {2026},
-  version = {1.0.0},
+  version = {1.1.0},
   url     = {https://github.com/Eriemon/LogicSAT},
   license = {Apache-2.0},
   note    = {Standalone RTL equivalence checker and SAT solver}

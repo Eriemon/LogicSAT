@@ -167,7 +167,9 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
             println!("s EQUIVALENT");
             return Ok(0);
         }
-        if deadline.is_some() { return Err("use concrete timed comparison".into()); }
+        // A difference between abstract sums is inconclusive. Reuse the
+        // parsed pair and the same deadline for concrete witness replay.
+        check_time()?;
     }
     let mut qa = if seq { reset_state(&a, reset)? } else { Vec::new() };
     let mut qb = if seq { reset_state(&b, reset)? } else { Vec::new() };

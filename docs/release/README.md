@@ -1,6 +1,6 @@
 # Release workflow / 发布流程
 
-[Notes template / 双语模板](template.md) · [v1.0.0 example / 首版示例](v1.0.0.md) · [Repository layout / 工作目录](../workspaces.md)
+[Notes template / 双语模板](template.md) · [v1.1.0 / 本版说明](v1.1.0.md) · [v1.0.0 example / 首版示例](v1.0.0.md) · [Repository layout / 工作目录](../workspaces.md)
 
 Each stable release binds one version, one reviewed commit and one set of verified files. The branch and annotated tag identify the same commit on publication day. GitHub's **Latest** designation provides stable download links. Never move an existing version tag or replace an already published binary in place.
 
@@ -9,6 +9,10 @@ Each stable release binds one version, one reviewed commit and one set of verifi
 Use the bare version number as the GitHub Release title, for example `1.0.0`. Keep the `v` prefix on the Git tag (`v1.0.0`). Put both languages in the body.
 
 GitHub Release 标题统一使用纯版本号，例如 `1.0.0`。Git 标签保留前缀，例如 `v1.0.0`。产品介绍和中英文说明写在正文中。
+
+The worked commands below describe v1.0.0. For v1.1.0, the additional Linux x86-64 executable `logicsat-rattle-linux-x86_64` is built and checked separately, included in SHA256SUMS and uploaded alongside the three Rust executables. See [Rattle](../../rattle/README.md) for the build command.
+
+下方命令保留 v1.0.0 的示例。v1.1.0 额外构建并独立验收 Linux x86-64 的 `logicsat-rattle-linux-x86_64`。校验清单包含四个程序，发布时连同清单共上传五个文件。构建方法见 [Rattle](../../rattle/README.md)。
 
 ## 1. Prepare / 确定版本与范围
 

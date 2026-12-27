@@ -4,9 +4,12 @@ from pathlib import Path
 import random
 import statistics
 import subprocess
-import sys
 import tempfile
 import time
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmark"))
+from test_dataset_json import OUTPUT, inputs
 
 RATTLE = Path("rattle/logicsat").resolve()
 RUST = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path("rust/target/release/logicsat").resolve()
@@ -80,7 +83,11 @@ def small(tmp):
 
 
 def corpus():
-    formulae = sorted(Path("dataset/files").glob("*.cnf"))
+    if not OUTPUT.is_file():
+        raise FileNotFoundError(OUTPUT)
+    formulae = sorted((inputs() / "files").glob("*.cnf"))
+    if len(formulae) != 15:
+        raise ValueError("expected 15 CNF inputs")
     series = {RUST: [], RATTLE: []}
     for path in formulae:
         for i in range(6):

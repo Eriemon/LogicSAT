@@ -1,14 +1,10 @@
 # 独立 RTL 清单与核验
 
-[脚本](../../../tests/rattle/test_repaired_sources.py) 从项目根目录运行。它只处理本地私有副本，清单、源码和日志不随仓库分发。工作目录为 `results/rattle/repairs/`。原始输入为 `dataset/manifest.jsonl`、该清单引用的主文件和依赖、`results/rattle/sources/events.jsonl`。后者是提交 475b931 使用的原件运行记录。
+[脚本](../../../tests/rattle/test_repaired_sources.py) 从项目根目录运行。它只处理本地私有副本，清单、源码和日志不随仓库分发。工作目录为 `results/rattle/repairs/`。运行时从 dataset/logicsat-dataset.json 提取两组源码及依赖，使用 results/rattle/sources/events.jsonl 复核历史未通过集合。
 
 ## 输入与隔离
 
-`dataset/rtl/index.jsonl` 位于修复工作目录，保存 149 个编号、原 ID、原内容哈希、相对路径和配套依赖。可编辑主文件为同目录的 `U编号.sv`。这些文件由原件逐一复制和编辑，原数据集不充当输出目录。首次准备需要本机保存的私有修复目录，单独检出代码无法还原副本。
-
-`rows` 逐行解析 UTF-8 JSON。`digest` 直接计算原始字节的 SHA-256。`checked` 只接受原清单约定的相对文件名，读取后再次比对内容地址。`store` 在修复目录的 files 下按摘要写入独立文件，拒绝符号链接、目录偏离和同名异内容。已经存在且字节一致时可以复用。历次试验的旧内容在服务器上可能保留，运行样本由清单指定，不能按目录内文件数推算。
-
-`prepare` 核对原始清单摘要，按原 ID 和文件名匹配 1145 条记录中未通过的 149 项，并核对索引编号、依赖和空标签。它拒绝指向原件的同一文件或未修改的副本。保留原 ID 和任务类型，用修复后的内容地址替换主文件字段，origin 同时记录两侧摘要。`write` 输出机器可读 JSONL。七份电梯设计复用同一原版显示模块。
+BASE 和 DATA 是 [JSON 读取器](../benchmark/test_dataset_json.md) 各自维护的临时目录。rows 读取临时参数表，digest 核对原始字节，checked 验证临时原件路径及摘要。既有编辑目录仅在导入时使用。prepare 按原顺序核对 1145 项原件及基线的内容地址，要求 149 个修复版逐一对应历史未通过集合。再检查原始编号、-R 后缀、testbench、支持文件内容、接口与实际变更。模块拆分仅在临时目录中进行。write 输出检查记录。新的 mapped 及 lint 结果使用修复版编号。
 
 `check_header` 去注释和空白后，从原件构造预期的首个模块声明，再与独立副本的完整声明比较。下列变更只适用于表中编号，不能任意增删或重排端口。非 ANSI 声明在模块体内定义的方向和内部连接仍需结合独立编译与仿真检查。
 

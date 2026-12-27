@@ -1,4 +1,5 @@
 //! Independent dataset driver. The checker receives RTL/CNF, never reference labels.
+mod inputs;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -281,7 +282,7 @@ fn run() -> Result<bool> {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("rust/target/release/logicsat"))
         .canonicalize()?;
-    std::env::set_current_dir(root.join("dataset"))?;
+    std::env::set_current_dir(inputs::directory(&root)?)?;
     let mut args = std::env::args().skip(1);
     let mut jobs = 1usize;
     let mut comb = false;

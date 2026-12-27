@@ -3,8 +3,11 @@ from pathlib import Path
 import json
 import random
 import subprocess
-import sys
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "benchmark"))
+from test_dataset_json import inputs
 
 EXE = Path(sys.argv[1]).resolve()
 OUT = Path("results/rattle/sources")
@@ -58,7 +61,7 @@ def evaluate(lines, vectors):
 
 def replay(work, row, fields):
     reset, active, clocks, targets = fields
-    path = (Path("dataset") / row["file"]).resolve()
+    path = (inputs() / row["file"]).resolve()
     lines = subprocess.check_output([EXE, "blif", "-hierarchy-top", path], text=True, timeout=20).splitlines()
     top = lines[0].split()[1]
     widths = ports(lines[1].split()[1:])
@@ -202,7 +205,7 @@ if __name__ == "__main__":
         work = Path(directory).resolve()
         print(f"> INFO: [event] checks={regression(work)}", flush=True)
         records = []
-        for row in map(json.loads, (Path("dataset") / "manifest.jsonl").read_text().splitlines()):
+        for row in map(json.loads, (inputs() / "manifest.jsonl").read_text().splitlines()):
             if row["task"] == "source" and Path(row["file"]).stem[:8] in CASES:
                 records.append(replay(work, row, CASES[Path(row["file"]).stem[:8]]))
                 print(json.dumps(records[-1]), flush=True)

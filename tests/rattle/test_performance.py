@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from test_sat import verify
+from test_sat import inputs, verify
 from test_equivalence import FIRST, GOLD, GATE
 
 ROOT = Path.cwd()
@@ -27,7 +27,7 @@ def sample(exe, args, legacy):
         signal.alarm(15)
     try:
         start = time.perf_counter_ns()
-        p = subprocess.run([exe, *args], cwd="dataset", capture_output=True,
+        p = subprocess.run([exe, *args], cwd=inputs(), capture_output=True,
                            timeout=15 if legacy else None)
         elapsed = (time.perf_counter_ns() - start) / 1e6
     finally:
@@ -45,7 +45,7 @@ def compare(key, args, expected, tools, legacy, repeats):
                 if p.returncode != 0 or not p.stdout.startswith(b"c UNSATISFIABLE\n"):
                     raise AssertionError((key, name, p.returncode, p.stderr[:200]))
                 check = tools["new"] if name == "rust" else tools["rust"]
-                verify(check, ROOT / "dataset" / args[1], p.stdout)
+                verify(check, inputs() / args[1], p.stdout)
             else:
                 status = [line for line in p.stdout.decode().splitlines() if line.startswith("s ")]
                 if expected == "inductive" and len(status) == 1 and status[0].startswith("s INDUCTIVE "):
@@ -64,10 +64,10 @@ def main(target=ROOT / "results/rattle/targeted"):
     paths = [Path(p).resolve(strict=True) for p in sys.argv[1:]]
     tools = dict(zip(("old", "new", "rust"), paths))
     signal.signal(signal.SIGALRM, expired)
-    manifest = Path("dataset/manifest.jsonl")
+    manifest = inputs() / "manifest.jsonl"
     rows = [r for r in map(json.loads, manifest.read_text().splitlines())
             if r["task"] == "equiv" and r["origin"].get("kind") == "comb"]
-    cnfs = sorted(Path("dataset/files").glob("*.cnf"))
+    cnfs = sorted((inputs() / "files").glob("*.cnf"))
     if len(rows) != 506 or len({r["id"] for r in rows}) != 506 or len(cnfs) != 15:
         raise AssertionError("incomplete corpus")
     data = dict(cpu=sorted(os.sched_getaffinity(0)),
@@ -77,13 +77,13 @@ def main(target=ROOT / "results/rattle/targeted"):
         legacy = mode == "legacy"
         rtl = [compare(r["id"], [*r["argv"], "-verify"], r["expect"], tools, legacy, 6)
                for r in rows]
-        sat = [compare(p.stem, ["sat", str(p.relative_to("dataset"))], "unsat", tools, legacy, 12)
+        sat = [compare(p.stem, ["sat", str(p.relative_to(inputs()))], "unsat", tools, legacy, 12)
                for p in cnfs]
         public = []
         for top, first in FIRST.items():
             for fault in (False, True):
                 cmd = "induct" if first > 1 and not fault else "equiv"
-                args = [cmd, top, "../" + GOLD, "--", "../" + GATE]
+                args = [cmd, top, str(ROOT / GOLD), "--", str(ROOT / GATE)]
                 if fault:
                     args.append("-DINJECT_FAULT=1")
                 if first > 1:

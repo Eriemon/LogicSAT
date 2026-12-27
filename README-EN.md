@@ -8,8 +8,8 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ad4ee"></a>
-  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0"><img alt="LogicSAT v1.0.0" src="https://img.shields.io/badge/version-v1.0.0-8ce85d"></a>
-  <img alt="Written in Rust" src="https://img.shields.io/badge/language-Rust-ffb85c">
+  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.1.0"><img alt="LogicSAT v1.1.0" src="https://img.shields.io/badge/version-v1.1.0-8ce85d"></a>
+  <img alt="Written in Rust and Rattle" src="https://img.shields.io/badge/language-Rust%20%2B%20Rattle-ffb85c">
   <img alt="RTL equivalence checking" src="https://img.shields.io/badge/target-RTL%20equivalence-8ce85d">
 </p>
 
@@ -18,12 +18,13 @@
   With the same inputs, when do the two designs first produce different outputs?
 </p>
 
-LogicSAT is an open-source RTL equivalence checker written in Rust. It can prove that two designs agree under the conditions you specify. If it finds a counterexample, it shows which outputs differ first. You can export the trace as a waveform and inspect it cycle by cycle.
+LogicSAT is an open-source RTL equivalence checker with independent Rust and Rattle implementations. It can prove that two designs agree under the conditions you specify. If it finds a counterexample, it shows which outputs differ first. You can export the trace as a waveform and inspect it cycle by cycle.
 
 ## History
 
 | Version | Highlights |
 | --- | --- |
+| [**v1.1.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.1.0) | Adds an experimental Rattle executable for Linux x86-64, with faster combinational checks, counterexample replay and netlist validation. [Release notes](docs/release/v1.1.0.md) |
 | [**v1.0.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0) | First standalone Rust release. Combinational and sequential equivalence, shortest counterexamples, waveform export and proof checking. [Release notes](docs/release/v1.0.0.md) |
 
 ## Demo
@@ -67,13 +68,14 @@ Choose one executable from the [latest stable release](https://github.com/Eriemo
 | --- | --- | --- |
 | Linux x86-64 | [logicsat-linux-x86_64-musl](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-linux-x86_64-musl) | Static build for portability |
 | Linux x86-64 | [logicsat-linux-x86_64-gnu](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-linux-x86_64-gnu) | Static glibc build for GNU/Linux |
+| Linux x86-64 | [logicsat-rattle-linux-x86_64](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-rattle-linux-x86_64) | Experimental static Rattle build |
 | Windows x64 | [logicsat-windows-x86_64.exe](https://github.com/Eriemon/LogicSAT/releases/latest/download/logicsat-windows-x86_64.exe) | Native console executable, tested under Wine |
 
 The executable takes your design files as input. On Linux, make the downloaded file executable. You can rename it to `logicsat` or `logicsat.exe`.
 
 ## Build from source
 
-Use a current Rust toolchain from the repository root. Cargo uses the checked-in lockfile and the tests use the included RTL fixtures.
+Use a current Rust toolchain from the repository root. Cargo uses the checked-in lockfile and the tests use the included RTL fixtures. See the [Rattle build instructions](rattle/README.md) for the separate toolchain.
 
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml
@@ -84,16 +86,16 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 ## Benchmarks
 
 <p align="center">
-  <img src="assets/readme/benchmark.png" width="100%" alt="Four small combinational designs, each with and without an injected fault. LogicSAT had lower median end-to-end time on all eight checks. Geometric mean speedups were 19.0× over Yosys SAT and 74.9× over EQY.">
+  <img src="assets/readme/benchmark.png" width="100%" alt="LogicSAT-rust and LogicSAT-rattle compared with Yosys SAT and EQY on 396 checks with valid results from all four tools.">
 </p>
 
-Each of the four small combinational designs was checked twice, once as written and once with an injected fault. All three tools agreed on all eight outcomes. Speedups are geometric means of per-check median time ratios, including startup and RTL parsing. [Measurements, commands and scope](docs/release/validation.md)
+The pre-release comparison covered 506 combinational RTL pairs and 8 public checks. Across the 396 checks with valid results from all four tools, Rattle achieved a geometric mean speedup of 1.52× over Rust. Each category shows its best speedup. The other 118 checks timed out or failed validation and are excluded from the ratios. [Measurements and scope](docs/rattle/comparison.md)
 
 ## Commands and results
 
 - **Find the first mismatch.** Incremental SAT searches for the shortest failing prefix under the full set of constraints. See the signal names and both values, or export VCD and WaveJSON.
 - **Choose the proof.** Use `equiv` for a combinational comparison or a bounded trace. Use `induct` to prove a state relation after reset. You can also check RTL against an independent netlist.
-- **Run one executable.** The Linux musl build is 6.63 MB. The Rust frontend, SAT solver and proof checker handle supported Yosys SAT scripts and EQY jobs without either external tool installed.
+- **Run one executable.** The Linux Rust musl build is 6.63 MB and the Rattle build is 7.09 MB. The frontend, SAT solver and proof checker handle supported Yosys SAT scripts and EQY jobs without either external tool installed.
 
 [Command-line guide](rust/README.md)
 
@@ -109,7 +111,7 @@ Read the status line in addition to the exit code. `BOUNDED N` covers N samples 
 
 ## Repository
 
-- [Rust](rust/) contains the production implementation. [Rattle](rattle/) is an independent experimental implementation that passed [506 combinational comparisons and 153 CLI regression tests](docs/rattle/validation.md). See the [roadmap](docs/roadmap.md).
+- [Rust](rust/) contains the production implementation. [Rattle](rattle/) is an independent experimental implementation that passed [506 combinational comparisons and 153 CLI regression tests](docs/rattle/comparison.md). See the [roadmap](docs/roadmap.md).
 - [Tests](tests/) contains the public regression suite, RTL fixtures and optional benchmark drivers. The [benchmark format](dataset/README.md) is public. Private inputs, external reference designs and raw run logs are excluded.
 - [Documentation](docs/README.md) covers the implementation, limitations and [release procedure](docs/release/README.md).
 
@@ -133,9 +135,9 @@ If you use LogicSAT in research, teaching or engineering, cite the software usin
 ```bibtex
 @software{liu_2026_logicsat,
   author  = {Liu, Jiyuan and Li, He},
-  title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust}},
+  title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust} and {Rattle}},
   year    = {2026},
-  version = {1.0.0},
+  version = {1.1.0},
   url     = {https://github.com/Eriemon/LogicSAT},
   license = {Apache-2.0},
   note    = {Standalone RTL equivalence checker and SAT solver}

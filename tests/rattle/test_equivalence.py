@@ -9,6 +9,8 @@ import sys
 import tempfile
 import time
 
+from test_sat import OUTPUT, inputs
+
 ROOT = Path.cwd()
 RATTLE = ROOT / "rattle/logicsat"
 RUST = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / "rust/target/release/logicsat"
@@ -247,6 +249,19 @@ def optimization_paths(tmp):
     """Check the timed dispatch, branch overlays, array bounds and mapped names."""
     a, b = tmp / "ref.sv", tmp / "candidate.sv"
     args = ["equiv", "m", str(a), "--", str(b), "-verify", "-timeout", "10"]
+    # Reverse parity across enough inputs to grow both BDD tables. An
+    # isolated fault requires an exact model, even when probes miss it.
+    parity = "module m(input [15:0] a, output y); assign y="
+    a.write_text(parity + "^a; endmodule")
+    reverse = "^".join(f"a[{i}]" for i in reversed(range(16)))
+    for fault in (0, 1):
+        extra = " ^ (a==16'hb714)" if fault else ""
+        b.write_text(parity + reverse + extra + "; endmodule")
+        for exe in (RUST, RATTLE):
+            _, lines = execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+            if fault:
+                require(f"v 1 a {0xb714:016b}" in lines, lines)
+
     header = "module m(input [7:0] a, output y); "
     for op, expr in (("~&", "!( &a )"), ("~|", "!( |a )"), ("~^", "!( ^a )"), ("^~", "~^a")):
         a.write_text(header + f"assign y={op}a; endmodule")
@@ -339,14 +354,14 @@ def interchange(tmp):
 def private(*, timed=False):
     counts = {}
     matched = []
-    for line in Path("dataset/manifest.jsonl").read_text().splitlines():
+    for line in (inputs() / "manifest.jsonl").read_text().splitlines():
         row = json.loads(line)
         if row["task"] != "equiv" or row["origin"].get("kind") != "comb":
             continue
         cmd = [RATTLE, *row["argv"], "-verify"]
         if timed:
             cmd.extend(["-timeout", "60"])
-        p = subprocess.run(cmd, cwd="dataset", capture_output=True, text=True, timeout=15)
+        p = subprocess.run(cmd, cwd=inputs(), capture_output=True, text=True, timeout=15)
         group = counts.setdefault(row["family"], {})
         result = row["expect"]
         require(p.returncode == int(result == "counterexample") and
@@ -365,7 +380,7 @@ def private(*, timed=False):
                     fixed.extend(["-set", name, f"{len(bits)}'b{bits}"])
                 else:
                     outputs[name] = values
-            replayed = subprocess.run([RUST, *row["argv"], *fixed, "-verify"], cwd="dataset",
+            replayed = subprocess.run([RUST, *row["argv"], *fixed, "-verify"], cwd=inputs(),
                                       capture_output=True, text=True, timeout=15)
             actual = {v[2]: v[3:] for v in map(str.split, replayed.stdout.splitlines())
                       if len(v) == 5 and v[:2] == ["v", "1"]}
@@ -384,7 +399,7 @@ def private(*, timed=False):
         for i in range(4):
             for exe in ([RUST, RATTLE] if i % 2 else [RATTLE, RUST]):
                 start = time.perf_counter_ns()
-                p = subprocess.run([exe, *row["argv"], "-verify"], cwd="dataset",
+                p = subprocess.run([exe, *row["argv"], "-verify"], cwd=inputs(),
                                    capture_output=True, timeout=15)
                 elapsed = (time.perf_counter_ns() - start) / 1e6
                 require(p.returncode == int(row["expect"] == "counterexample") and
@@ -431,5 +446,5 @@ if __name__ == "__main__":
         optimization_paths(Path(directory))
         interchange(Path(directory))
         tasks = public(Path(directory))
-    pairs = private() if Path("dataset/manifest.jsonl").is_file() else []
+    pairs = private() if OUTPUT.is_file() else []
     benchmark(tasks, pairs)

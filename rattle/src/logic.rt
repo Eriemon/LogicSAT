@@ -432,16 +432,23 @@ pub fn read(bits: &[u64], id: u32) -> u64 {
 struct Bdd {
     deadline: Option<std::time::Instant>,
     nodes: Vec<(u32, u32, u32)>,
-    unique: HashMap<(u32, u32, u32), u32>,
-    cache: HashMap<(u32, u32, u32), u32>,
+    unique: HashMap<u64, u32>,
+    cache: HashMap<u64, u32>,
 }
 
 impl Bdd {
+    // With 8192 nodes, both complemented edges fit in 14 bits each.
+    // Preserve all 32 bits of the variable or operation number.
+    #[inline]
+    fn key(tag: u32, a: u32, b: u32) -> u64 {
+        ((tag as u64) << 28) | ((a as u64) << 14) | b as u64
+    }
+
     fn make(&mut self, var: u32, lo: u32, hi: u32) -> Result<u32, String> {
         if lo == hi { return Ok(lo); }
         let sign = lo & 1;
         let key = (var, lo ^ sign, hi ^ sign);
-        let entry = match self.unique.entry(key) {
+        let entry = match self.unique.entry(Self::key(var, key.1, key.2)) {
             std::collections::hash_map::Entry::Occupied(hit) => return Ok(*hit.get() ^ sign),
             std::collections::hash_map::Entry::Vacant(slot) => slot,
         };
@@ -462,7 +469,7 @@ impl Bdd {
             return Ok(if op == 2 { a ^ b } else if a == b { a } else { 0 });
         }
         if depth > 512 || self.cache.len() > 1000000 { return Err("BDD apply limit".into()); }
-        let key = (op, a, b);
+        let key = Self::key(op, a, b);
         if let Some(&id) = self.cache.get(&key) { return Ok(id); }
         if let Some(end) = self.deadline {
             if self.cache.len() >= 4096 || (self.cache.len() % 128 == 0 && std::time::Instant::now() >= end) {

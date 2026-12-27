@@ -38,3 +38,7 @@ run=./results/manual/release/logicsat-run
 ## 当前核对
 
 服务器只做了 18 项入口与小样本检查，覆盖任意前态、零初态、显式复位、未定义输入拒绝、无效参数、单条清单过滤、独立参考过滤、实际 Rust PicoRV32 作业及重复运行隔离。检查了 977 条记录所需的原始和选定参考、971 份唯一 RTL 文件与清单摘要。原驱动和产品二进制摘要均与验收一致。完整批量和外部 EQY 正式计时由操作者按需启动，当前核对记录保存在 `results/manual/smoke.json` 与 `results/manual/validation.json`。
+
+## 单文件输入
+
+case 和 refs 模式在创建运行目录前调用 [inputs::directory](inputs.md) 启动 JSON 输入适配。reference 使用同一临时目录的 files 子目录验证配套输入，独立网表路径仍来自原结果树。bench 将选择交给批量驱动，pico 的公开用例不依赖私有 JSON。

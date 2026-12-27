@@ -1,4 +1,5 @@
 //! Manual front end to the existing executables. Never infer proof from a historical label.
+mod inputs;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -151,12 +152,12 @@ fn reference(root: &Path, cmd: &mut Command, row: &Value, policy: &str) -> Resul
         }
         _ => return Err("unknown initial-state policy".into()),
     }
-    let base = root.join("dataset/files").canonicalize()?;
+    let data = inputs::directory(root)?;
+    let base = data.join("files").canonicalize()?;
     for src in
         std::iter::once(&row["source"]).chain(row["support"].as_array().ok_or("invalid support")?)
     {
-        let f = root
-            .join("dataset")
+        let f = data
             .join(src.as_str().ok_or("invalid source")?)
             .canonicalize()?;
         if f.parent() != Some(base.as_path()) || !f.is_file() {
@@ -192,6 +193,7 @@ fn run() -> Result<u8> {
     }
     .canonicalize()?;
     let rows = if matches!(o.mode.as_str(), "case" | "refs") {
+        inputs::directory(&root)?;
         select(&root, &o)?
     } else {
         vec![]

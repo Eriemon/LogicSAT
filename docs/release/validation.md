@@ -4,7 +4,7 @@
 
 ## README benchmark / 首页性能对比
 
-[Chart / 图表](../../assets/readme/benchmark.png) · [Gold / 参考](../../tests/complex_rtl/test_gold.sv) · [Gate / 候选](../../tests/complex_rtl/test_gate.sv) · [Faults / 故障说明](../tests/complex_rtl/test_gate.md)
+[Chart / 图表](https://github.com/Eriemon/LogicSAT/blob/v1.0.0/assets/readme/benchmark.png) · [Gold / 参考](../../tests/complex_rtl/test_gold.sv) · [Gate / 候选](../../tests/complex_rtl/test_gate.sv) · [Faults / 故障说明](../tests/complex_rtl/test_gate.md)
 
 The chart covers the four combinational tops in the public fixture. Each top has an equivalent pair and a second comparison with `INJECT_FAULT` enabled on the candidate. Each tool read the same two source files. All three proved the four correct pairs and found differences in all four faulty pairs. Measurements include process startup, parsing, checking and exit. EQY also starts subprocesses and writes intermediate files. These ratios describe the complete commands on these small designs. They do not measure solver throughput or predict performance on large sequential designs.
 

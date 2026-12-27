@@ -59,6 +59,23 @@ fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
             s = tail;
             continue;
         }
+        // Outside the selected module only comments, preprocessor lines
+        // and a complete "module" token can change the scanner state.
+        if !selected && !name_next && b != b'm' {
+            let bytes = s.as_bytes();
+            let mut pos = 1;
+            while pos < bytes.len() {
+                let c = bytes[pos];
+                if !c.is_ascii() || c == b'/' || c == 96 { break; }
+                if c == b'm' {
+                    let prev = bytes[pos-1];
+                    if !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'\'' { break; }
+                }
+                pos += 1;
+            }
+            s = &s[pos..];
+            continue;
+        }
         let mut n = 1;
         if b.is_ascii_alphanumeric() || b == b'_' {
             while n < s.len() {
@@ -562,6 +579,13 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     fn range(&mut self, array: bool) -> Res<usize> {
         if !self.take("[") { return Ok(1); }
+        if self.t.get(self.i+1) == Some(&":") && self.t.get(self.i+3) == Some(&"]") {
+            if let (Ok(a), Ok(b)) = (self.peek().parse::<u8>(), self.t[self.i+2].parse::<u8>()) {
+                if (if array { a } else { b }) != 0 { return Err("unsupported range".into()); }
+                self.i += 4;
+                return Ok(a.max(b) as usize + 1);
+            }
+        }
         let a = value(&self.expression(0)?).ok_or("constant range")?;
         self.eat(":")?;
         let b = value(&self.expression(0)?).ok_or("constant range")?;
@@ -710,6 +734,33 @@ impl<'a, 'b> Parser<'a, 'b> {
         Ok(parts)
     }
 
+    // Consume only a complete, in-range constant selection. A rejected
+    // attempt leaves the expression cursor and all driver checks intact.
+    fn static_part(&mut self, n: usize) -> Option<(usize, usize)> {
+        let digits = *self.t.get(self.i)?;
+        let a = if let Ok(i) = digits.parse::<u8>() {
+            i as usize
+        } else {
+            let v = &self.vars[self.find(digits).ok()?];
+            if !matches!(v.kind, "genvar"|"integer") || v.nba || v.array
+                || (self.explicit && v.kind != "integer" && v.driver != self.driver) {
+                return None;
+            }
+            value(&v.bits)?
+        };
+        let (start, count, used) = match *self.t.get(self.i+1)? {
+            "]" => (a, 1, 2),
+            ":" if self.t.get(self.i+3) == Some(&"]") => {
+                let b = self.t[self.i+2].parse::<u8>().ok()? as usize;
+                (b, a.checked_sub(b)? + 1, 4)
+            }
+            _ => return None,
+        };
+        if a >= n { return None; }
+        self.i += used;
+        Some((start, count))
+    }
+
     fn parts(&mut self, k: usize, read: bool) -> Res<(usize, Vec<(usize, u32)>)> {
         let n = self.vars[k].size;
         let count = self.vars[k].count;
@@ -722,6 +773,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             for (a, _) in &mut offsets { *a *= n; }
         }
         if !self.take("[") { return Ok((n, offsets)); }
+        if let Some((low, size)) = self.static_part(n) {
+            for (a, _) in &mut offsets { *a += low; }
+            return Ok((size, offsets));
+        }
         let index = self.expression(0)?;
         if self.take(":") {
             let high = value(&index).ok_or("slice bound")?;

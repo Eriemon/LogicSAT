@@ -1,4 +1,4 @@
-"""Build and check a separate manifest of repaired, still unlabeled designs."""
+"""Read and check the embedded collection of repaired, still unlabeled designs."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
@@ -10,8 +10,8 @@ import tempfile
 import test_source_audit as audit
 
 ROOT = Path("results/rattle/repairs").resolve()
-DATA = ROOT / "dataset"
-BASE = Path("dataset").resolve()
+DATA = audit.inputs("repairs")
+BASE = audit.inputs()
 
 
 def rows(path):
@@ -29,16 +29,6 @@ def checked(path):
     if digest(data) != Path(path).stem:
         raise ValueError(path)
     return data
-
-
-def store(path, content):
-    if path.is_symlink() or path.resolve().parent != DATA / "files":
-        raise ValueError(path)
-    if path.exists():
-        if path.read_bytes() != content:
-            raise ValueError(path)
-    else:
-        path.write_bytes(content)
 
 
 def check_header(tag, original, repaired):
@@ -75,41 +65,36 @@ def check_header(tag, original, repaired):
 
 
 def prepare():
-    manifest = BASE / "manifest.jsonl"
-    if digest(manifest.read_bytes()) != "b2a1e1e899fd996656c00a21558c974cb87166457ea58ae3f8bf6ba63080cb40":
-        raise ValueError("original manifest changed")
-    original = {r["id"]: r for r in rows(manifest) if r["task"] == "source"}
+    originals = [r for r in rows(BASE / "manifest.jsonl") if r["task"] == "source"]
     baseline = rows(ROOT.parent / "sources/events.jsonl")
-    failed = {r["id"]: r["file"] for r in baseline if not r["verified"]}
-    index = rows(DATA / "rtl/index.jsonl")
-    if (len(original) != 1145 or len(baseline) != 1145 or len(failed) != 149
-            or len(index) != 149 or len({r["tag"] for r in index}) != 149
-            or failed != {r["id"]: r["source"] for r in index}):
+    failed = {}
+    for row, old in zip(originals, baseline, strict=True):
+        if row["file"] != old["file"]:
+            raise ValueError("baseline order or source changed")
+        if not old["verified"]:
+            failed[row["id"]] = row
+    units = rows(DATA / "manifest.jsonl")
+    if (len(originals) != 1145 or len(units) != 149 or len(failed) != 149
+            or len({r["origin"]["tag"] for r in units}) != 149
+            or {r["origin"]["original_id"] for r in units} != set(failed)):
         raise ValueError("source cohort mismatch")
-    (DATA / "files").mkdir(exist_ok=True)
-    result = []
-    for case in index:
-        row = original[case["id"]].copy()
-        if (row["file"] != case["source"] or row["expect"] is not None
-                or row.get("support", []) != case["support"] or not re.fullmatch(r"U\d{3}", case["tag"])):
+    for unit in units:
+        case = unit["origin"]
+        original = failed[case["original_id"]]
+        if (case["source"] != original["file"] or unit["expect"] is not None
+                or unit["id"] != original["id"] + "-R"
+                or original.get("support", []) != unit.get("support", [])
+                or not re.fullmatch(r"U\d{3}", case["tag"])):
             raise ValueError(case)
-        src = checked(row["file"])
-        path = DATA / "rtl" / (case["tag"] + ".sv")
-        if path.is_symlink() or path.samefile(BASE / row["file"]) or digest(src) != case["sha256"]:
-            raise ValueError(case)
-        content = path.read_bytes()
+        src = checked(original["file"])
+        content = (DATA / unit["file"]).read_bytes()
         check_header(case["tag"], src, content)
-        if src == content:
-            raise ValueError(f"unchanged source {case['tag']}")
-        for dep in case["support"]:
-            store(DATA / dep, checked(dep))
-        row["file"] = "files/" + digest(content) + ".sv"
-        row["origin"] = dict(case, repaired_sha256=digest(content))
-        store(DATA / row["file"], content)
-        result.append(row)
-    write("dataset/manifest.jsonl", result)
-    print(f"> INFO: [repair] staged {len(result)} isolated units")
-    return result
+        if src == content or digest(content) != Path(unit["file"]).stem:
+            raise ValueError(case["tag"])
+        for dep in unit.get("support", []):
+            if (DATA / dep).read_bytes() != checked(dep):
+                raise ValueError(dep)
+    return units
 
 
 def write(name, data):

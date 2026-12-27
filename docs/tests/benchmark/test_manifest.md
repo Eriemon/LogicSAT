@@ -38,3 +38,7 @@
 ## 原始配套 RTL
 
 `tests/benchmark/test_manifest.rs` 的 `run` 对 source 记录的可选 `support` 字段验证数组类型、每个文件的路径、扩展名、普通文件属性及与主文件和其他依赖之间的唯一性。`source_record` 在主文件后依次加入这些源文件，交给 `mapped` 做映射、回读和反相负例。没有依赖字段的记录仍按原文件运行。源文件选取由清单给出，驱动不会按相似名字扫描其他候选，也不会给原件附加期望结论。
+
+## 单文件输入
+
+run 使用 [inputs::directory](inputs.md) 获取测试进程的临时根，不再以原件目录作为工作目录。初次调用通过 Python 3.10 及以上读取 logicsat-dataset.json。默认组为 original，LOGICSAT_GROUP=repairs 时配合 --sources 选择修复版。所有相对路径判定、选项筛选、证明检查及反相检查保留。前缀筛选现在使用 LS- 编号。
