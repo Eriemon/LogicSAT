@@ -239,10 +239,98 @@ impl<T: Clone> Shared<T> {
         std::rc::Rc::unwrap_or_clone(self.0)
     }
 }
+// Speculative processes and symbolic arms read a shared snapshot. Only
+// words written in that scope are copied, including partial array writes.
+#[derive(Clone, Default)]
+struct Bindings {
+    local: Shared<Signals>,
+    parent: Option<std::rc::Rc<Bindings>>,
+    removed: BTreeSet<String>,
+}
+
+impl Bindings {
+    fn fork(&self) -> Self {
+        Self { parent: Some(std::rc::Rc::new(self.clone())), ..Self::default() }
+    }
+
+    fn get(&self, key: &str) -> Option<&Word> {
+        let mut scope = self;
+        loop {
+            if let Some(value) = scope.local.get(key) {
+                return Some(value);
+            }
+            if scope.removed.contains(key) {
+                return None;
+            }
+            scope = scope.parent.as_deref()?;
+        }
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn insert(&mut self, key: String, value: Word) {
+        self.removed.remove(&key);
+        self.local.insert(key, value);
+    }
+
+    fn remove(&mut self, key: &str) -> Option<Word> {
+        let old = self.local.remove(key);
+        if self.parent.is_some() && self.removed.insert(key.to_owned()) {
+            return old.or_else(|| self.parent.as_ref()?.get(key).cloned());
+        }
+        old
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Word> {
+        if self.parent.is_some() && !self.local.contains_key(key) {
+            let value = self.get(key)?.clone();
+            self.insert(key.to_owned(), value);
+        }
+        self.local.get_mut(key)
+    }
+
+    // Drop the snapshot before writing into the parent to avoid COW of
+    // the entire frame on a successful deferred process.
+    fn commit(mut self, target: &mut Self) {
+        self.parent = None;
+        for key in self.removed {
+            target.remove(&key);
+        }
+        for (key, word) in self.local.owned() {
+            target.insert(key, word);
+        }
+    }
+
+    fn owned(mut self) -> Signals {
+        if let Some(parent) = self.parent.take() {
+            let mut values = std::rc::Rc::unwrap_or_clone(parent).owned();
+            for key in self.removed {
+                values.remove(&key);
+            }
+            values.extend(self.local.owned());
+            values
+        } else {
+            self.local.owned()
+        }
+    }
+
+    fn changes(&self) -> impl Iterator<Item = &String> {
+        self.local.keys().chain(self.removed.iter())
+    }
+
+    // Once both arms finish, the caller supplies the common pre-branch
+    // value for untouched names. A deleted name must not inherit it.
+    fn changed_or<'a>(&'a self, key: &str, prior: Option<&'a Word>) -> Option<&'a Word> {
+        if self.removed.contains(key) { None } else { self.local.get(key).or(prior) }
+    }
+}
+
 #[derive(Clone, Default)]
 struct State {
-    vars: Shared<Signals>,
-    pending: Shared<Signals>,
+    vars: Bindings,
+    pending: Bindings,
     widths: Shared<Widths>,
     signed: Shared<BTreeSet<String>>,
     arrays: Shared<BTreeMap<String, (isize, isize)>>,
@@ -281,6 +369,7 @@ pub struct Design<'a> {
     lib: &'a Library,
     template: State,
     prefixes: std::cell::RefCell<BTreeMap<String, (State, usize)>>,
+    padded_reads: BTreeSet<String>,
     setup: Vec<Action>,
     pub inputs: Widths,
     pub outputs: Widths,
@@ -367,6 +456,7 @@ pub fn static_value(lib: &Library, module: &Module, f: &Logic, e: &Expr) -> Res<
         lib,
         module,
         prefixes: Default::default(),
+        padded_reads: BTreeSet::new(),
         template: State::default(),
         setup: vec![],
         inputs: Widths::new(),
@@ -1040,7 +1130,12 @@ impl<'a, 'b> Eval<'a, 'b> {
                         }
                         // A wide index must not wrap. Decode the low bits in
                         // a balanced tree and check all discarded high bits.
-                        if lo == 0
+                        // A missing low prefix is still addressable. Pad it
+                        // with the same unknown word as the linear fallback.
+                        // Bound the added rows by the number of real rows.
+                        let prefix = lo > 0 && self.design.padded_reads.contains(id)
+                            && !f.gold_x && addr.iter().all(|b| b.known());
+                        if (lo == 0 || prefix)
                             && hi >= 0
                             && ((f.undef && !f.gold_x)
                                 || (addr.len() < isize::BITS as usize - 1
@@ -1050,7 +1145,11 @@ impl<'a, 'b> Eval<'a, 'b> {
                             let limit = (hi as usize + 1)
                                 .min(1usize.checked_shl(addr.len() as u32).unwrap_or(usize::MAX));
                             let mut rows = (0..limit)
-                                .map(|i| read(i as isize))
+                                .map(|i| if (i as isize) < lo {
+                                    Ok(f.unknowns(natural))
+                                } else {
+                                    read(i as isize)
+                                })
                                 .collect::<Res<Vec<_>>>()?;
                             // A full address space has no unused rows. In
                             // wildcard mode a padding bit is a free variable;
@@ -1434,7 +1533,14 @@ impl<'a, 'b> Eval<'a, 'b> {
                             [Action::Assign(Expr::Id(dst), rhs, false)]
                             if dst == name && local_only(rhs, &local.widths));
                         if !closed {
-                            for (key, value) in s.vars.iter() {
+                            let flat;
+                            let values = if s.vars.parent.is_some() {
+                                flat = s.vars.clone().owned();
+                                &flat
+                            } else {
+                                &*s.vars.local
+                            };
+                            for (key, value) in values {
                                 if !local.widths.contains_key(key) {
                                     local.widths.insert(key.clone(), value.len());
                                     local.vars.insert(key.clone(), value.clone());
@@ -1718,9 +1824,16 @@ impl<'a, 'b> Eval<'a, 'b> {
             f.observe(&bits);
             map.insert(target, bits);
         } else {
-            let old = map
-                .entry(target)
-                .or_insert_with(|| vec![Bit { one: 0, zero: 0 }; w]);
+            // Copy the inherited word only on the first slice write.
+            let parent = &map.parent;
+            let removed = map.removed.remove(&target);
+            let old = match map.local.entry(target) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let prior = if removed { None } else { parent.as_ref().and_then(|p| p.get(e.key())) };
+                    e.insert(prior.cloned().unwrap_or_else(|| vec![Bit { one: 0, zero: 0 }; w]))
+                }
+            };
             old[offset..offset + bits.len()].copy_from_slice(&bits);
         }
         Ok(())
@@ -1844,6 +1957,10 @@ impl<'a, 'b> Eval<'a, 'b> {
                     }
                 }
                 let mut high = s.clone();
+                high.vars = s.vars.fork();
+                if clocked {
+                    high.pending = s.pending.fork();
+                }
                 high.assertions.clear();
                 high.assumptions.clear();
                 high.writes.clear();
@@ -1855,13 +1972,22 @@ impl<'a, 'b> Eval<'a, 'b> {
                 s.unresolved
                     .retain(|id| high.unresolved.contains(id) && low.unresolved.contains(id));
                 let mask = if f.gold_x { test } else { Bit::bool(test.one) };
+                high.vars.parent = None;
+                low.vars.parent = None;
+                if clocked {
+                    high.pending.parent = None;
+                    low.pending.parent = None;
+                }
                 let (dst, left, right) = if clocked {
                     (&mut s.pending, &high.pending, &low.pending)
                 } else {
                     (&mut s.vars, &high.vars, &low.vars)
                 };
-                for (k, v) in left.iter() {
-                    if let Some(other) = right.get(k) {
+                // Preserve lexical join order and hence Boolean node numbering.
+                let touched: BTreeSet<_> = left.changes().chain(right.changes()).collect();
+                for k in touched {
+                    let prior = dst.get(k);
+                    if let (Some(v), Some(other)) = (left.changed_or(k, prior), right.changed_or(k, prior)) {
                         if v != other {
                             let mut joined = Vec::with_capacity(v.len());
                             for (&l, &r) in v.iter().zip(other) {
@@ -1886,17 +2012,14 @@ impl<'a, 'b> Eval<'a, 'b> {
                         dst.remove(k);
                     }
                 }
-                for k in right.keys() {
-                    if !left.contains_key(k) {
-                        dst.remove(k);
-                    }
-                }
                 if clocked {
                     for id in high.immediate.union(&low.immediate) {
                         if !s.widths.contains_key(id) {
                             continue;
                         }
-                        let (Some(a), Some(b)) = (high.vars.get(id), low.vars.get(id)) else {
+                        let prior = s.vars.get(id);
+                        let (Some(a), Some(b)) =
+                            (high.vars.changed_or(id, prior), low.vars.changed_or(id, prior)) else {
                             // A block-local value defined on only one path must
                             // not escape its branch.
                             s.vars.remove(id);
@@ -2160,6 +2283,16 @@ impl<'a> Design<'a> {
         &self.template.offsets
     }
 
+    // Prefer a common decoder shape only when the peer has an actual
+    // zero-based array. Identical nonzero ranges often match linear RTL.
+    pub(crate) fn align_reads(&mut self, peer: &Design) {
+        for (name, &(lo, hi)) in self.template.arrays.iter() {
+            if lo > 0 && lo <= hi - lo + 1 && peer.template.arrays.get(name) == Some(&(0, hi)) {
+                self.padded_reads.insert(name.clone());
+            }
+        }
+    }
+
     pub fn uniform_events(&self) -> bool {
         self.module.synchronous.first().is_some_and(|first| {
             self.module
@@ -2224,6 +2357,7 @@ impl<'a> Design<'a> {
             module,
             lib,
             prefixes: Default::default(),
+            padded_reads: BTreeSet::new(),
             template: State::default(),
             setup: vec![],
             inputs: Widths::new(),
@@ -2407,7 +2541,7 @@ impl<'a> Design<'a> {
             if !st.writes.is_empty() {
                 return Err("multi-port memory initialization".into());
             }
-            st.vars.extend(st.pending.owned());
+            st.vars.local.extend(st.pending.owned());
             // An initialized alias of an equal-width register denotes
             // the same storage bits. Reject contradictory initial values.
             for op in &module.body {
@@ -2478,8 +2612,8 @@ impl<'a> Design<'a> {
         if self.inputs.len() != input.len() || self.regs.len() != state.len() {
             return Err("incomplete frame binding".into());
         }
-        s.vars.extend(input.clone());
-        s.vars.extend(state.clone());
+        s.vars.local.extend(input.clone());
+        s.vars.local.extend(state.clone());
         // async2sync keeps the sampled storage separate from the visible
         // reset mux. All combinational consumers see reset immediately.
         if let Some((pin, high, values)) = &self.visible_reset {
@@ -2499,7 +2633,7 @@ impl<'a> Design<'a> {
                 _ => {}
             }
         }
-        s.pending = Shared(std::rc::Rc::new(state.clone()));
+        s.pending.local = Shared(std::rc::Rc::new(state.clone()));
         let ctx = Eval {
             circuit: f,
             design: self,
@@ -2526,8 +2660,13 @@ impl<'a> Design<'a> {
                     continue;
                 }
                 let mut tmp = s.clone();
+                tmp.vars = s.vars.fork();
                 match ctx.execute(a, &mut tmp, false) {
-                    Ok(()) => s = tmp,
+                    Ok(()) => {
+                        tmp.vars.commit(&mut s.vars);
+                        tmp.vars = s.vars;
+                        s = tmp;
+                    }
                     Err(e) if e.starts_with("undriven ") => {
                         last = e;
                         retry.push(a);
@@ -2597,7 +2736,7 @@ impl<'a> Design<'a> {
                 )
             })?;
             let at = |l: Lit| remap[l.unsigned_abs() as usize] * l.signum();
-            for word in s.vars.values_mut() {
+            for word in s.vars.local.values_mut() {
                 for bit in word {
                     bit.one = at(bit.one);
                     bit.zero = at(bit.zero);
@@ -2655,7 +2794,7 @@ impl<'a> Design<'a> {
                             if state.widths.get(to) == Some(&1)
                                 && state.vars.get(from).is_some_and(|w| w.len() == 1)
                             {
-                                let value = state.vars[from].clone();
+                                let value = state.vars.get(from).unwrap().clone();
                                 state.vars.insert(to.clone(), value);
                             }
                         }
@@ -2776,6 +2915,8 @@ impl<'a> Design<'a> {
         let mut result = vec![];
         for process in &self.module.synchronous {
             let mut one = s.clone();
+            one.vars = s.vars.fork();
+            one.pending = s.pending.fork();
             let mut fields = Signals::new();
             for (i, (name, edge)) in process.events.iter().enumerate() {
                 if name == "$global_clock" && !s.widths.contains_key(name) {
@@ -2792,7 +2933,7 @@ impl<'a> Design<'a> {
             if !one.assertions.is_empty() || !one.assumptions.is_empty() {
                 return Err("event properties".into());
             }
-            for (name, next) in one.pending.iter() {
+            for (name, next) in one.pending.local.iter() {
                 if &state[name] != next {
                     fields.insert(format!("next:{name}"), next.clone());
                 }

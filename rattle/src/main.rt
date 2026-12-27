@@ -84,7 +84,14 @@ fn binary(values: &[u64], word: &[u32]) -> String {
     word.iter().rev().map(|&lit| if read(values, lit) & 1 != 0 { '1' } else { '0' }).collect()
 }
 
-fn run(args: &[String]) -> Res<i32> {
+fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<i32> {
+    let deadline = timed.map(|t| t.0);
+    let check_time = || -> Res<()> {
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err("timed query expired".into());
+        }
+        Ok(())
+    };
     if args.len() == 2 && args[0] == "sat" {
         return sat::command(&args[1]);
     }
@@ -120,29 +127,47 @@ fn run(args: &[String]) -> Res<i32> {
     }
     // This subset admits only fully defined inputs and internally defined bits.
     if undef != defined { return Err("expected -enable_undef with -set-def-inputs".into()); }
-    let gold = fs::read_to_string(&args[2]).map_err(|e| e.to_string())?;
-    let gate = fs::read_to_string(&args[4]).map_err(|e| e.to_string())?;
-    let a = Design::parse(&gold, &args[1], false)?;
-    let b = Design::parse(&gate, &args[1], fault)?;
+    let (gold_text, gate_text);
+    let (gold, gate) = if let Some((_, a, b)) = timed {
+        (a, b)
+    } else {
+        gold_text = fs::read_to_string(&args[2]).map_err(|e| e.to_string())?;
+        gate_text = fs::read_to_string(&args[4]).map_err(|e| e.to_string())?;
+        (gold_text.as_str(), gate_text.as_str())
+    };
+    let a = Design::parse(gold, &args[1], false)?;
+    if deadline.is_some() && (!a.small_comb() || depth != 0 || induct) {
+        return Err("use general timed query".into());
+    }
+    let b = Design::parse(gate, &args[1], fault)?;
+    if deadline.is_some() && (!b.small_comb() || !a.small_pair(&b)) {
+        return Err("use general timed query".into());
+    }
+    check_time()?;
     let seq = !a.clock.is_empty();
     if a.clock != b.clock || seq != (induct || depth > 0) || seq != !reset.is_empty()
         || (seq && (reset == a.clock || !a.ports.contains(&(reset, 1)) || !b.ports.contains(&(reset, 1)))) {
         return Err("expected matching clock and explicit active-high reset for sequential checks".into());
     }
     let mut g = Graph::new();
+    g.deadline = deadline;
     // For generated reduction networks a modular identity may discharge
     // every output before any carry chain is needed. This is proof-only.
     if !seq && a.generated() && b.generated() {
         let mut abstract_graph = Graph::new();
         abstract_graph.defer_sums = true;
+        if a.outputs.len() == 1 { abstract_graph.sum_width = a.outputs[0].1; }
+        abstract_graph.deadline = deadline;
         let pins = inputs(&mut abstract_graph, &a, reset, false);
         // A rejected construct needs the general frontend. Retrying the
         // same limited parser with concrete adders repeats both expansions.
         let (l, r) = pair(&mut abstract_graph, &a, &b, &pins, &[], &[])?;
         if mismatch(&mut abstract_graph, &l.out, &r.out) == 0 {
+            check_time()?;
             println!("s EQUIVALENT");
             return Ok(0);
         }
+        if deadline.is_some() { return Err("use concrete timed comparison".into()); }
     }
     let mut qa = if seq { reset_state(&a, reset)? } else { Vec::new() };
     let mut qb = if seq { reset_state(&b, reset)? } else { Vec::new() };
@@ -168,9 +193,10 @@ fn run(args: &[String]) -> Res<i32> {
         let x = inputs(&mut g, &a, reset, false);
         let (l, r) = pair(&mut g, &a, &b, &x, &qa, &qb)?;
         let diff = mismatch(&mut g, &l.out, &r.out);
+        check_time()?;
         // For wide data selected by one control, prove both cofactors.
         // A satisfiable arm still needs a concrete model of the full miter.
-        if !seq && diff != 0 && g.inputs >= 32 && x.iter().filter(|w| w.len() == 1).count() == 1 {
+        if deadline.is_none() && !seq && diff != 0 && g.inputs >= 32 && x.iter().filter(|w| w.len() == 1).count() == 1 {
             let bit = x.iter().find(|w| w.len() == 1).unwrap()[0];
             let low = g.and(diff, bit ^ 1);
             let high = g.and(diff, bit);
@@ -212,12 +238,14 @@ fn run(args: &[String]) -> Res<i32> {
                 }
             }
             if names.is_empty() { return Err("output replay mismatch".into()); }
+            check_time()?;
             println!("s COUNTEREXAMPLE\nc first_diff frame={} signals={}\n{}", frame, names.join(","), lines.join("\n"));
             return Ok(verify as i32);
         }
         qa = l.next;
         qb = r.next;
     }
+    check_time()?;
     if seq { println!("s BOUNDED {}", depth); } else { println!("s EQUIVALENT"); }
     Ok(0)
 }
@@ -227,7 +255,7 @@ fn main() {
     // A declined query has produced no output and consumed no stdin.
     // Profiling needs the general engine's complete stage counters.
     if env::var("LOGICSAT_PROFILE").as_deref() != Ok("1") {
-        if let Ok(code) = run(&args) { process::exit(code); }
+        if let Ok(code) = run(&args, None) { process::exit(code); }
     }
     process::exit(general::run(args));
 }

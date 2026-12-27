@@ -15,3 +15,7 @@ taskset -c 7 python3 -B tests/rattle/test_performance.py \
 `compare` 要求状态行唯一且与标签一致，允许归纳状态携带关系描述，反例必须返回 1。CNF 必须返回 UNSAT，使用 [test_sat.verify](test_sat.md) 交叉验证每份证书，两版 Rattle 的证明均交给 Rust，Rust 的证明交给新 Rattle。复核时间不计入求解。失败或超时终止运行，只有完整执行才写 `results/rattle/targeted/timings.json`。每个任务保留三版原始毫秒采样和各自中位数。历史测量目录 tuning 保留不动。
 
 原有 343 项按首轮本地归档 `results/rattle/benchmark-rattle.json` 的 paired ID 集合选取。该分组仅用于汇总，不作为求解器输入。其余 163 项采用集合差，分组前检查 ID 唯一、总数和包含关系。
+
+## 独立结果目录
+
+`main(target)` 允许 Python 调用者传入结果目录，以便保留历史三版计时。直接执行脚本仍默认写入结果树中的 targeted 目录。测试命令、样本数、预热、计时、超时和交叉复核规则完全相同。本轮在项目根目录调用，传入 Path("results/rattle/acceleration")。

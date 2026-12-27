@@ -127,17 +127,40 @@ fn execute(args: Vec<String>) -> Res<bool> {
         ("eqy", _) => vec![script::job(&args[1..])?],
         ("-p", 2) => script::yosys(&args[1])?,
         ("-s", 2) => script::yosys(&fs::read_to_string(&args[1]).map_err(|e| e.to_string())?)?,
-        _ => vec![equiv::Plan::parse(&args)?],
+        _ => {
+            let plan = equiv::Plan::parse(&args)?;
+            // Parse once so a declined fast query keeps the original deadline.
+            if plan.mode == "equiv" && args.len() >= 7 && args[3] == "--" && args[args.len()-2] == "-timeout"
+                && plan.left.len() == 1 && plan.right.len() == 1
+                && plan.left[0] == args[2] && plan.right[0] == args[4]
+                && [2, 4].iter().all(|&i| !args[i].starts_with(['-', '+']))
+                && plan.deadline.is_some() && std::env::var("LOGICSAT_PROFILE").as_deref() != Ok("1")
+            {
+                let read = |path: &str| -> Res<String> {
+                    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+                    if text.len() > 4_000_000 { return Err("source size limit".into()); }
+                    Ok(text)
+                };
+                let left = read(&args[2])?;
+                let right = read(&args[4])?;
+                let inputs = (plan.deadline.unwrap(), left.as_str(), right.as_str());
+                if let Ok(status) = crate::run(&args[..args.len()-2], Some(inputs)) {
+                    return Ok(status == 0);
+                }
+                return evaluate(plan, Some((&left, &right)));
+            }
+            vec![plan]
+        }
     };
     for plan in plans {
-        if !evaluate(plan)? {
+        if !evaluate(plan, None)? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-fn evaluate(mut p: equiv::Plan) -> Res<bool> {
+fn evaluate(mut p: equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
     if !p.rules.delay.is_zero() {
         eprintln!(
             "> INFO: [eqy] native preparation delay {} s",
@@ -154,8 +177,11 @@ fn evaluate(mut p: equiv::Plan) -> Res<bool> {
     f.formal_defined = p.formal_defined;
     f.abstract_cells = p.abstract_cells;
     let phase = profile::group("load_sources");
-    let mut left = rtl::load(&p.left, p.inline.as_deref())?;
-    let mut right = rtl::load(&p.right, None)?;
+    let (mut left, mut right) = if let Some((a, b)) = sources {
+        (rtl::load(&[], Some(a))?, rtl::load(&[], Some(b))?)
+    } else {
+        (rtl::load(&p.left, p.inline.as_deref())?, rtl::load(&p.right, None)?)
+    };
     drop(phase);
     let phase = profile::group("source_rewrites");
     let sample_edges = p
@@ -346,6 +372,8 @@ fn evaluate(mut p: equiv::Plan) -> Res<bool> {
     };
     if let Some(ref mut gate) = b {
         gate.is_gate = true;
+        a.align_reads(gate);
+        gate.align_reads(&a);
         if p.sync[1] && p.pdk.is_none() && !(p.eqy_depth.is_some() && gate.separate_events) {
             gate.sample_clocked_properties(&f)?;
         }

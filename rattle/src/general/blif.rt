@@ -110,57 +110,61 @@ fn boundary(f: &Logic, d: &Design) -> Res<Boundary> {
 }
 
 // Absorb the nearest gates while their combined support fits in one LUT.
-fn cut(ops: &[Op], root: Lit) -> Vec<Lit> {
-    let mut leaves = vec![root];
-    let mut expanded = 0;
-    while expanded < 4 {
-        let mut next = None;
-        for (i, &k) in leaves.iter().enumerate().rev() {
-            if let Op::And(a, b) | Op::Parity(a, b) = ops[k as usize] {
-                let mut candidate = leaves.clone();
-                candidate.remove(i);
-                candidate.extend([a.abs(), b.abs()].into_iter().filter(|&l| l != T));
-                candidate.sort_unstable();
-                candidate.dedup();
-                if candidate.len() <= 4 {
-                    next = Some(candidate);
-                    break;
+fn cut(ops: &[Op], root: Lit) -> ([Lit; 4], usize) {
+    let mut leaves = [root; 4];
+    let mut len = 1;
+    for _ in 0..4 {
+        let mut changed = false;
+        'candidate: for i in (0..len).rev() {
+            let (Op::And(a, b) | Op::Parity(a, b)) = ops[leaves[i] as usize] else {
+                continue;
+            };
+            let mut next = leaves;
+            next.copy_within(i + 1..len, i);
+            let mut count = len - 1;
+            for child in [a.abs(), b.abs()] {
+                if child == T || next[..count].contains(&child) {
+                    continue;
                 }
+                if count == 4 {
+                    continue 'candidate;
+                }
+                next[count] = child;
+                count += 1;
             }
+            next[..count].sort_unstable();
+            leaves = next;
+            len = count;
+            changed = true;
+            break;
         }
-        let Some(replaced) = next else { break };
-        leaves = replaced;
-        expanded += 1;
+        if !changed {
+            break;
+        }
     }
-    leaves
+    (leaves, len)
 }
 
-fn simulate(ops: &[Op], root: Lit, leaves: &[Lit], row: usize) -> Res<bool> {
+// Bit r is the output for row r. Unused high rows never reach the writer.
+fn simulate(ops: &[Op], root: Lit, leaves: &[Lit]) -> Res<u16> {
     let id = root.abs();
-    let bit = if id == T {
-        true
+    let bits = if id == T {
+        u16::MAX
     } else if let Some(pos) = leaves.iter().position(|&x| x == id) {
-        row & (1 << pos) != 0
+        [0xaaaa, 0xcccc, 0xf0f0, 0xff00][pos]
     } else {
-        let eval = |l| simulate(ops, l, leaves, row);
         match ops[id as usize] {
-            Op::And(a, b) => eval(a)? && eval(b)?,
-            Op::Parity(a, b) => eval(a)? ^ eval(b)?,
+            Op::And(a, b) => simulate(ops, a, leaves)? & simulate(ops, b, leaves)?,
+            Op::Parity(a, b) => simulate(ops, a, leaves)? ^ simulate(ops, b, leaves)?,
             Op::Input => return Err("incomplete LUT support".into()),
         }
     };
-    Ok(bit ^ (root < 0))
+    Ok(if root < 0 { !bits } else { bits })
 }
 
 fn emit(b: &Boundary, top: &str) -> Res<()> {
     let _span = crate::general::profile::start(crate::general::profile::Stage::BlifWrite);
     let names: HashMap<_, _> = b.inputs.iter().map(|(n, &k)| (k, n)).collect();
-    let wire = |id: Lit| {
-        names
-            .get(&id)
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| format!("n{id}"))
-    };
     let mut live = vec![false; b.ops.len()];
     for l in b.outputs.values() {
         live[l.unsigned_abs() as usize] = true;
@@ -176,11 +180,27 @@ fn emit(b: &Boundary, top: &str) -> Res<()> {
             }
             continue;
         }
-        let leaves = cut(&b.ops, k as Lit);
-        for &i in &leaves {
+        let (leaves, width) = cut(&b.ops, k as Lit);
+        for &i in &leaves[..width] {
             live[i as usize] = true;
         }
-        cells.push((k as Lit, leaves));
+        cells.push((k as Lit, leaves, width));
+    }
+    // Every LUT of the same width shares the row encodings, LSB first.
+    let mut rows = [[[0u8; 7]; 16]; 5];
+    for width in 0..=4 {
+        for row in 0..1 << width {
+            let line = &mut rows[width][row];
+            for bit in 0..width {
+                line[bit] = b'0' + ((row >> bit) & 1) as u8;
+            }
+            if width != 0 {
+                line[width] = b' ';
+            }
+            let end = width + usize::from(width != 0);
+            line[end] = b'1';
+            line[end + 1] = b'\n';
+        }
     }
     let mut out = io::BufWriter::new(io::stdout().lock());
     let write_net = || -> io::Result<()> {
@@ -192,22 +212,26 @@ fn emit(b: &Boundary, top: &str) -> Res<()> {
             }
             writeln!(out)?;
         }
-        for (id, leaves) in cells.into_iter().rev() {
-            write!(out, ".names")?;
-            for &l in &leaves {
-                write!(out, " {}", wire(l))?;
+        for (id, leaves, width) in cells.into_iter().rev() {
+            let pins = &leaves[..width];
+            out.write_all(b".names")?;
+            for &l in pins {
+                if matches!(b.ops[l as usize], Op::Input) {
+                    write!(out, " {}", names[&l])?;
+                } else {
+                    write!(out, " n{l}")?;
+                }
             }
             writeln!(out, " n{id}")?;
-            for row in 0..(1 << leaves.len()) {
-                if simulate(&b.ops, id, &leaves, row).map_err(io::Error::other)? {
-                    for i in 0..leaves.len() {
-                        write!(out, "{}", (row >> i) & 1)?;
-                    }
-                    if !leaves.is_empty() {
-                        write!(out, " ")?;
-                    }
-                    writeln!(out, "1")?;
+            let mut bits = simulate(&b.ops, id, pins).map_err(io::Error::other)?;
+            let bytes = if width == 0 { 2 } else { width + 3 };
+            while bits != 0 {
+                let row = bits.trailing_zeros() as usize;
+                if row >= 1 << width {
+                    break;
                 }
+                out.write_all(&rows[width][row][..bytes])?;
+                bits &= bits - 1;
             }
         }
         for (name, &l) in &b.outputs {
@@ -217,12 +241,13 @@ fn emit(b: &Boundary, top: &str) -> Res<()> {
                     writeln!(out, "1")?;
                 }
             } else {
-                writeln!(
-                    out,
-                    ".names {} {name}\n{} 1",
-                    wire(l.abs()),
-                    u8::from(l > 0)
-                )?;
+                let id = l.abs();
+                let bit = u8::from(l > 0);
+                if let Some(input) = names.get(&id) {
+                    writeln!(out, ".names {input} {name}\n{bit} 1")?;
+                } else {
+                    writeln!(out, ".names n{id} {name}\n{bit} 1")?;
+                }
             }
         }
         writeln!(out, ".end")?;
@@ -254,6 +279,22 @@ fn signature(ops: &[Op], l: Lit, inputs: &[Lit], limit: &mut usize) -> Option<u1
 }
 
 fn cover(line: &str, width: usize) -> Res<u16> {
+    // The common single-minterm encoding needs no token iterator. Keep
+    // the full parser below for whitespace variants and don't-care cubes.
+    let bytes = line.as_bytes();
+    if width != 0 && bytes.len() == width + 2 && &bytes[width..] == b" 1" {
+        let mut mask = u16::MAX;
+        for (i, &ch) in bytes[..width].iter().enumerate() {
+            let var = [0xaaaa, 0xcccc, 0xf0f0, 0xff00][i];
+            mask &= match ch {
+                b'0' => !var,
+                b'1' => var,
+                b'-' => u16::MAX,
+                _ => return Err("invalid cube symbol".into()),
+            };
+        }
+        return Ok(mask);
+    }
     let mut words = line.split_whitespace();
     let mut mask = u16::MAX;
     if width != 0 {
@@ -277,6 +318,16 @@ fn cover(line: &str, width: usize) -> Res<u16> {
     Ok(mask)
 }
 
+// Only canonical decimal names can use the array. Names like n01 and
+// n+1 are distinct BLIF nets even if they suggest the same proof hint.
+fn net_index(name: &str, len: usize) -> Option<usize> {
+    let digits = name.strip_prefix('n')?;
+    if !matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|&k| k < len)
+}
+
 fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
     let _span = crate::general::profile::start(crate::general::profile::Stage::BlifCheck);
     let mut lines = src
@@ -297,6 +348,10 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
         }
     }
     let mut nets: HashMap<&str, Lit> = b.inputs.iter().map(|(n, &v)| (n.as_str(), v)).collect();
+    // A zero slot means not yet driven. Valid literals are nonzero.
+    // No interface pin uses the n<decimal> internal namespace.
+    let mut numbered = vec![0; b.ops.len().min(src.len())];
+    nets.reserve(b.outputs.len());
     let mut checked = 0;
     let mut luts = 0;
     let mut wide = 0;
@@ -310,32 +365,40 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
             return Err("unsupported BLIF directive".into());
         }
         let name = parts.next_back().ok_or("missing BLIF target")?;
-        if nets.contains_key(name) {
+        let slot = net_index(name, numbered.len());
+        if slot.map_or_else(|| nets.contains_key(name), |i| numbered[i] != 0) {
             return Err(format!("duplicate BLIF net {name}"));
         }
-        let pins = parts
-            .map(|n| {
-                nets.get(n)
-                    .copied()
-                    .ok_or_else(|| format!("undriven BLIF net {n}"))
-            })
-            .collect::<Res<Vec<_>>>()?;
-        if pins.len() > 4 {
-            return Err("LUT exceeds four inputs".into());
+        let mut fanins = [0; 4];
+        let mut width = 0;
+        for n in parts {
+            if width == 4 {
+                return Err("LUT exceeds four inputs".into());
+            }
+            let v = match net_index(n, numbered.len()) {
+                Some(i) => numbered[i],
+                None => nets.get(n).copied().unwrap_or(0),
+            };
+            if v == 0 {
+                return Err(format!("undriven BLIF net {n}"));
+            }
+            fanins[width] = v;
+            width += 1;
         }
+        let pins = &fanins[..width];
         let mut table = 0;
         while lines.peek().is_some_and(|l| !l.starts_with('.')) {
             table |= cover(lines.next().unwrap(), pins.len())?;
         }
-        let hint = name
-            .strip_prefix('n')
-            .and_then(|s| s.parse::<Lit>().ok())
+        let hint = slot.map(|i| i as Lit)
+            .or_else(|| name.strip_prefix('n')?.parse::<Lit>().ok())
             .filter(|&i| {
                 i > 1 && (i as usize) < b.ops.len() && !matches!(b.ops[i as usize], Op::Input)
             });
-        let expected = b.outputs.get(name).copied().or(hint);
+        let output = if slot.is_some() { None } else { b.outputs.get(name).copied() };
+        let expected = output.or(hint);
         let value = if let Some(l) =
-            expected.filter(|&l| signature(&b.ops, l, &pins, &mut 96) == Some(table))
+            expected.filter(|&l| signature(&b.ops, l, pins, &mut 96) == Some(table))
         {
             checked += 1;
             l
@@ -354,13 +417,17 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
                     }),
             )
         };
-        if !b.outputs.contains_key(name) {
+        if output.is_none() {
             luts += 1;
             if pins.len() > 2 {
                 wide += 1;
             }
         }
-        nets.insert(name, value);
+        if let Some(i) = slot {
+            numbered[i] = value;
+        } else {
+            nets.insert(name, value);
+        }
     }
     if lines.next().is_some() {
         return Err("trailing BLIF directives".into());

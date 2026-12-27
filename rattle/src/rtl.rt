@@ -21,7 +21,6 @@ fn literal(s: &str) -> Res<Word> {
 }
 
 fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
-    if !text.is_ascii() { return Err("non-ASCII source".into()); }
     let mut t = Vec::with_capacity((text.len() / 4).min(1024));
     let mut name_next = false;
     let mut selected = false;
@@ -32,6 +31,9 @@ fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
     let mut s = text;
     while !s.is_empty() {
         let b = s.as_bytes()[0];
+        // Comment bodies are skipped in one step below. Reject non-ASCII
+        // tokens, but allow UTF-8 documentation inside those comments.
+        if !b.is_ascii() { return Err("non-ASCII source token".into()); }
         if b.is_ascii_whitespace() {
             let mut n = 1;
             while n < s.len() && s.as_bytes()[n].is_ascii_whitespace() { n += 1; }
@@ -64,7 +66,8 @@ fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
                 if !c.is_ascii_alphanumeric() && c != b'_' && c != b'\'' { break; }
                 n += 1;
             }
-        } else if s.len() >= 2 && matches!(&s[..2], "=="|"!="|"<="|">="|"<<"|">>"|"&&"|"||"|"~^"|"^~"|"~&"|"~|"|"**"|"++"|"--") {
+        } else if s.len() >= 2 && s.as_bytes()[1].is_ascii()
+            && matches!(&s[..2], "=="|"!="|"<="|">="|"<<"|">>"|"&&"|"||"|"~^"|"^~"|"~&"|"~|"|"**"|"++"|"--") {
             n = 2;
         }
         // Retain just the selected module, but scan the complete source for
@@ -145,6 +148,24 @@ fn id(s: &str) -> bool {
 }
 
 impl<'a> Design<'a> {
+    // Skip unbounded expansion and four-state literals before loading
+    // the other side of a speculative, time-limited combinational query.
+    pub fn small_comb(&self) -> bool {
+        let generated = self.generated();
+        let inputs = self.ports.iter().map(|p| p.1).sum::<usize>();
+        self.clock.is_empty() && self.t.len() <= (if inputs <= 16 && !generated { 1024 } else { 512 }) && inputs <= 128
+            && (generated || inputs <= 32)
+            && !self.t.iter().any(|t| *t == "function" || (!generated && *t == "for")
+                || t.contains('\'') && t.contains(['x', 'X', 'z', 'Z']))
+    }
+
+    // A single unrolled network cannot use the paired modular-sum proof.
+    // Only speculate when a full truth table will fit.
+    pub fn small_pair(&self, other: &Self) -> bool {
+        self.generated() == other.generated()
+            || self.ports.iter().map(|p| p.1).sum::<usize>() <= 13
+    }
+
     pub fn generated(&self) -> bool {
         self.t[self.body..].contains(&"generate")
     }
@@ -304,13 +325,16 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             "for" if generated => {
                 p.i += 1;
-                let (k, end) = p.loop_header("genvar")?;
+                let (k, start, end) = p.loop_header("genvar")?;
                 p.eat("begin")?;
                 p.eat(":")?;
                 if !id(p.pop()?) { return Err("generate name".into()); }
                 let body = p.i;
                 let scope = p.vars.len();
-                for j in 0..end {
+                for j in start..end {
+                    if p.g.deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+                        return Err("timed generate expired".into());
+                    }
                     p.vars[k].bits = number(j as u64, 32);
                     p.i = body;
                     while !p.take("end") { p.item(true)?; }
@@ -438,9 +462,10 @@ impl<'a> Expr<'a> {
                 return x;
             }
             return vec![match op {
-                "!" => g.any(&x) ^ 1,
+                "!"|"~|" => g.any(&x) ^ 1,
                 "|" => g.any(&x),
-                "&" => x.iter().fold(1, |s, &a| g.and(s, a)),
+                "&"|"~&" => x.iter().fold(1, |s, &a| g.and(s, a)) ^ u32::from(op == "~&"),
+                "~^"|"^~" => x.iter().fold(1, |s, &a| g.xor(s, a)),
                 _ => x.iter().fold(0, |s, &a| g.xor(s, a)),
             }];
         }
@@ -578,7 +603,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.eat(")")?;
                 e
             }
-            "!"|"~"|"^"|"|"|"&"|"+"|"-" => {
+            "!"|"~"|"^"|"|"|"&"|"~&"|"~|"|"~^"|"^~"|"+"|"-" => {
                 let arg = self.expr(12)?;
                 let n = if matches!(tok, "~"|"+"|"-") { arg.n } else { 1 };
                 Expr { op: tok, n, bits: Vec::new(), args: vec![arg] }
@@ -841,7 +866,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             for (s, yes) in cases { self.merge(&yes, s); }
         } else if self.take("for") {
             let scope = self.vars.len();
-            let (k, end) = self.loop_header("integer")?;
+            let (k, _, end) = self.loop_header("integer")?;
             let body = self.i;
             for j in 0..end {
                 self.vars[k].bits = number(j as u64, 32);
@@ -855,7 +880,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         Ok(())
     }
 
-    fn loop_header(&mut self, kind: &str) -> Res<(usize, usize)> {
+    fn loop_header(&mut self, kind: &str) -> Res<(usize, usize, usize)> {
         self.eat("(")?;
         let local = kind == "integer" && (self.take("int") || self.take("integer"));
         let name = self.pop()?;
@@ -863,11 +888,17 @@ impl<'a, 'b> Parser<'a, 'b> {
         let k = self.find(name)?;
         if self.vars[k].kind != kind || self.vars[k].driver != 0 { return Err("loop variable".into()); }
         self.eat("=")?;
-        self.eat("0")?;
+        let start = if kind == "genvar" {
+            self.pop()?.parse::<usize>().map_err(|_| "generate start")?
+        } else {
+            self.eat("0")?;
+            0
+        };
         self.eat(";")?;
         self.eat(name)?;
         self.eat("<")?;
         let end = width(self.pop()?.parse().map_err(|_| "loop limit")?)?;
+        if start >= end { return Err("empty generate range".into()); }
         self.eat(";")?;
         self.eat(name)?;
         if !self.take("++") {
@@ -878,6 +909,6 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         self.eat(")")?;
         self.vars[k].driver = self.driver;
-        Ok((k, end))
+        Ok((k, start, end))
     }
 }

@@ -243,6 +243,75 @@ def arithmetic_paths(tmp):
                 require("v 1 a " + format(0x197AC0DE713B, "064b") in lines, lines)
 
 
+def optimization_paths(tmp):
+    """Check the timed dispatch, branch overlays, array bounds and mapped names."""
+    a, b = tmp / "ref.sv", tmp / "candidate.sv"
+    args = ["equiv", "m", str(a), "--", str(b), "-verify", "-timeout", "10"]
+    header = "module m(input [7:0] a, output y); "
+    for op, expr in (("~&", "!( &a )"), ("~|", "!( |a )"), ("~^", "!( ^a )"), ("^~", "~^a")):
+        a.write_text(header + f"assign y={op}a; endmodule")
+        for fault in (0, 1):
+            b.write_text(header + f"assign y=({expr}) ^ 1'b{fault}; endmodule")
+            for exe in (RUST, RATTLE):
+                execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
+    a.write_text(header + "/* 位归约 */ assign y=~&a; endmodule", encoding="utf-8")
+    b.write_text(header + "assign y=!(&a); // 等价\nendmodule", encoding="utf-8")
+    execute(RATTLE, args, ["EQUIVALENT"])
+    execute(RATTLE, args[:-1] + ["0"], ["EQUIVALENT"])
+    execute(RATTLE, args[:-1] + ["not-a-timeout"], [], 2)
+    b.write_text(header + "assign y=&a; endmodule")
+    execute(RATTLE, args, ["COUNTEREXAMPLE"], 1)
+
+    # The ninth bit may be dropped only for an eight-bit result. Moving
+    # one bit or duplicating a column must invalidate the identity.
+    ports = "module m(input [7:0] a,b, output [7:0] y); genvar i; "
+    a.write_text(ports + "wire [7:0] x[0:2]; assign x[0]=a; generate "
+                 "for(i=1;i<3;i=i+1) begin : row assign x[i]=x[i-1]+b; end "
+                 "endgenerate assign y=x[2]; endmodule")
+    for output, fault in (("z[7:0]", 0), ("z[8:1]", 1), ("z[7:0]+b", 1)):
+        b.write_text(ports + "generate wire [8:0] z={1'b0,a}+({1'b0,b}+{1'b0,b}); "
+                     f"endgenerate assign y={output}; endmodule")
+        for exe in (RUST, RATTLE):
+            execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+    a.write_text(ports + "generate wire [7:0] z=a+b; endgenerate assign y=z; endmodule")
+    for low, fault in (("b[3:0]", 0), ("a[3:0]", 1)):
+        b.write_text(ports + "generate wire [7:0] z={b[7:4],a[3:0]}+{a[7:4]," + low +
+                     "}; endgenerate assign y=z; endmodule")
+        for exe in (RUST, RATTLE):
+            execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
+    # The internal address zero must not alias the first declared element.
+    inputs = "module m(input [1:0] addr, input [3:0] a,b,c, output [3:0] y); "
+    a.write_text(inputs + "wire [3:0] x[3:1]; assign x[1]=a; assign x[2]=b; assign x[3]=c; "
+                 "assign y=addr==0 ? 4'b0 : x[addr]; endmodule")
+    for zero, fault in (("0", 0), ("1", 1)):
+        b.write_text(inputs + f"assign y=addr==0 ? 4'd{zero} : addr==1 ? a : addr==2 ? b : c; endmodule")
+        for exe in (RUST, RATTLE):
+            execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
+    # Partial writes inherit the intact half. Both arms overwrite an earlier value.
+    ports = "module m(input [7:0] a,b, input s,t, output reg [7:0] y); "
+    a.write_text(ports + "wire [7:0] late; always @* begin y=a; if(s) begin "
+                 "y[3:0]=b[3:0]; if(t) y[7:4]=late[7:4]; end else y[3:0]=b[3:0]; end "
+                 "assign late=b; endmodule")
+    for selector, fault in (("s && t", 0), ("t", 1)):
+        b.write_text(ports + "always @* y={" + selector + " ? b[7:4] : a[7:4], b[3:0]}; endmodule")
+        for exe in (RUST, RATTLE):
+            execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
+    a.write_text("module m(input a,b,output y); assign y=a&b; endmodule")
+    blif = subprocess.check_output([RATTLE, "blif", "m", a], timeout=15)
+    # Net identifiers are hints, never aliases or evidence of equivalence.
+    prefix = b".model m\n.inputs i_a_0 i_b_0\n.outputs o_y_0\n"
+    body = b".names i_a_0 n2\n1 1\n.names i_b_0 n02\n1 1\n.names n2 n02 o_y_0\n11 1\n.end\n"
+    for data, rc in ((blif, 0), (prefix + body, 0), (prefix + body.replace(b"n02", b"n2"), 2),
+                     (prefix + body.replace(b"11 1", b"1- 1"), 1),
+                     (prefix + body.replace(b"11 1", b"z0 1"), 2)):
+        r = subprocess.run([RATTLE, "equiv-blif", "m", a], input=data, capture_output=True, timeout=15)
+        require(r.returncode == rc, (rc, r))
+
+
 def interchange(tmp):
     """Require both directions of FST interchange and captured EQY pin names."""
     (tmp / "d.v").write_text(
@@ -267,7 +336,7 @@ def interchange(tmp):
         subprocess.run([exe, "eqy", "pins.eqy"], cwd=tmp, capture_output=True, timeout=15, check=True)
 
 
-def private():
+def private(*, timed=False):
     counts = {}
     matched = []
     for line in Path("dataset/manifest.jsonl").read_text().splitlines():
@@ -275,6 +344,8 @@ def private():
         if row["task"] != "equiv" or row["origin"].get("kind") != "comb":
             continue
         cmd = [RATTLE, *row["argv"], "-verify"]
+        if timed:
+            cmd.extend(["-timeout", "60"])
         p = subprocess.run(cmd, cwd="dataset", capture_output=True, text=True, timeout=15)
         group = counts.setdefault(row["family"], {})
         result = row["expect"]
@@ -304,6 +375,9 @@ def private():
         group[result] = group.get(result, 0) + 1
     require(len(matched) == 506 and len({r["id"] for r in matched}) == 506, counts)
     print(json.dumps(dict(groups=counts)))
+    if timed:
+        # The dedicated manifest timer measures this route. Only replay here.
+        return matched
     rows = []
     for row in matched:
         times = {RUST: [], RATTLE: []}
@@ -354,6 +428,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         adversarial(Path(directory))
         arithmetic_paths(Path(directory))
+        optimization_paths(Path(directory))
         interchange(Path(directory))
         tasks = public(Path(directory))
     pairs = private() if Path("dataset/manifest.jsonl").is_file() else []

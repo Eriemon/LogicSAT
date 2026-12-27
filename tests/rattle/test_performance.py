@@ -58,7 +58,7 @@ def compare(key, args, expected, tools, legacy, repeats):
                 **{name: statistics.median(values) for name, values in times.items()})
 
 
-def main():
+def main(target=ROOT / "results/rattle/targeted"):
     if len(sys.argv) != 4 or len(os.sched_getaffinity(0)) != 1:
         raise SystemExit("> ERR: [usage] taskset -c CPU python3 tests/rattle/test_performance.py OLD NEW RUST")
     paths = [Path(p).resolve(strict=True) for p in sys.argv[1:]]
@@ -98,7 +98,6 @@ def main():
             print(f"> INFO: [{mode}] {label} old/new/rust ms={sums}", flush=True)
         for r in sat:
             print(f"> INFO: [{mode}] {r['id'][:8]} {r['old']:.3f} {r['new']:.3f} {r['rust']:.3f}")
-    target = ROOT / "results/rattle/targeted"
     target.mkdir(parents=True, exist_ok=True)
     (target / "timings.json").write_text(json.dumps(data, indent=2) + "\n")
 

@@ -54,7 +54,9 @@ fn parse(text: &str) -> Res<(usize, Formula)> {
 }
 
 struct Engine<const SEARCH: bool> {
-    db: Row,
+    // The parser caps variables at two million. After normalization even a
+    // maximal row has at most one polarity per variable. Offsets stay usize.
+    db: Vec<u32>,
     scratch: Row,
     watch: Vec<Vec<(usize, usize)>>,
     binary: Vec<Vec<(usize, usize)>>,
@@ -112,8 +114,8 @@ impl<const SEARCH: bool> Engine<SEARCH> {
             self.watch[row[0]].push((id, row[1]));
             self.watch[row[1]].push((id, row[0]));
         }
-        self.db.push(row.len());
-        self.db.extend_from_slice(row);
+        self.db.push(row.len() as u32);
+        self.db.extend(row.iter().map(|&lit| lit as u32));
         id
     }
 
@@ -180,17 +182,17 @@ impl<const SEARCH: bool> Engine<SEARCH> {
                     i += 1;
                     continue;
                 }
-                let end = id+1+self.db[id];
+                let end = id+1+self.db[id] as usize;
                 let row = &mut self.db[id+1..end];
-                let slot = (row[0] != dead) as usize;
-                let other = row[slot ^ 1];
+                let slot = (row[0] as usize != dead) as usize;
+                let other = row[slot ^ 1] as usize;
                 if self.truth[other] <= 0 {
                     let mut j = 2;
-                    while j < row.len() && self.truth[row[j]] < 0 { j += 1; }
+                    while j < row.len() && self.truth[row[j] as usize] < 0 { j += 1; }
                     if j < row.len() {
                         row.swap(slot, j);
                         self.watch[dead].swap_remove(i);
-                        self.watch[row[slot]].push((id, other));
+                        self.watch[row[slot] as usize].push((id, other));
                         continue;
                     }
                     if !self.force(other, id) { return Some(id); }
@@ -208,7 +210,8 @@ impl<const SEARCH: bool> Engine<SEARCH> {
         let mut open = 0;
         let mut i = self.trail.len();
         loop {
-            for &lit in &self.db[id+1..id+1+self.db[id]] {
+            for &lit in &self.db[id+1..id+1+self.db[id] as usize] {
+                let lit = lit as usize;
                 let v = lit / 2;
                 if self.level[v] == 0 || marks[v] == epoch { continue; }
                 marks[v] = epoch;
@@ -229,8 +232,8 @@ impl<const SEARCH: bool> Engine<SEARCH> {
                 for j in 1..row.len() {
                     let lit = row[j];
                     let reason = self.reason[lit/2];
-                    if reason != NONE && self.db[reason+1..reason+1+self.db[reason]].iter().all(|&x|
-                        self.level[x/2] == 0 || marks[x/2] == epoch) { continue; }
+                    if reason != NONE && self.db[reason+1..reason+1+self.db[reason] as usize].iter().all(|&x|
+                        self.level[x as usize/2] == 0 || marks[x as usize/2] == epoch) { continue; }
                     row[kept] = lit;
                     if self.level[lit/2] > back {
                         back = self.level[lit/2];
@@ -271,8 +274,8 @@ fn solve(n: usize, db: &Formula, limit: usize) -> Res<(Option<Vec<u64>>, Vec<Row
     let ready = db.rows().all(|r| e.permanent(r));
     let mut pos = 0;
     while pos < e.db.len() {
-        let end = pos + 1 + e.db[pos];
-        for &x in &e.db[pos+1..end] { activity[x/2] += 1; }
+        let end = pos + 1 + e.db[pos] as usize;
+        for &x in &e.db[pos+1..end] { activity[x as usize/2] += 1; }
         pos = end;
     }
     let mut order: Row = (1..=n).filter(|&v| activity[v] > 0).collect();
