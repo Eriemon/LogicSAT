@@ -326,6 +326,8 @@ def _temporary(group):
     doc = json.loads(OUTPUT.read_bytes())
     seen = set()
     written = set()
+    encode = json.JSONEncoder(ensure_ascii=False).encode
+    directory = owner.name + os.sep
     originals = {r["id"]: r for r in doc["original"]} if group == "repairs" else {}
     with (dest / "manifest.jsonl").open("x", encoding="utf-8", newline="\n") as stream:
         for record in doc[group]:
@@ -340,10 +342,10 @@ def _temporary(group):
                 if key not in written:
                     # The per-run directory is private and starts empty.
                     # Key generation already hashed the complete payload.
-                    with open(dest / key, "xb") as source:
+                    with open(directory + key, "xb") as source:
                         source.write(raw)
                     written.add(key)
-            print(json.dumps(row, ensure_ascii=False), file=stream)
+            stream.write(encode(row) + "\n")
     if len(seen) != (1842 if group == "original" else 149):
         raise ValueError("incomplete group")
     return owner

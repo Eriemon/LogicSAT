@@ -45,3 +45,7 @@
 ## 投影细分
 
 `successor_batch` 输出每轮编号、原图变量上界、实际使用的变量数、子句数、回放节点数及后继数量。`project_build` 记录集合编码和回放锥构造。`project_search` 包括变量编号、基础搜索和最终证明检查，`project_prepare` 和 `project_check` 是它的子项。`project_replay` 包括编号恢复、检查前提及加入控制集合。上层 `projection` 还包含样本收集和临时对象释放。子阶段不可重复相加。
+
+## 开关复用
+
+`enabled` 在首次请求时通过 OnceLock 取得 LOGICSAT_PROFILE 是否精确为 1。阶段的 `start` 及通用等价入口对限时尝试的判定复用该值。命令行快速入口在进入通用引擎之前仍可单独判断环境，避免普通快速命令为计时初始化共享状态。

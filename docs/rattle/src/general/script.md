@@ -63,3 +63,9 @@ EQY 一侧的 `read_rtlil` 接收一个文件，按配置所在目录解析，�
 `rattle/src/general/script.rt` 的 `source` 分别跟踪两侧的 `memory_map`、`memory_map -formal`、`memory`、`memory -nomap` 和 `synth`。显式映射、显式保留、未指定的含义不同。`eqy` 把处理状态传给策略校验。仅允许形如 `exec -- sleep N` 的非负整秒字面量转换成原生等待，检查解析和累计是否溢出。命令替换、其他程序、额外参数均不能进入外部进程。已有工艺库数据导入继续按固定的读取契约处理。
 
 准备阶段仅识别合法的字面等待时长，由 Rattle 标准库定时。任务中的文本不会作为 shell 命令执行。
+
+## SAT 查询的单次 RTLIL 转换
+
+普通脚本查询先克隆当前 Side，在这一份局部副本上调用 `prepare_il`。它按 memory_map 与 clk2fflogic 的相对次序生成内联文本和输入前缀。`parse_with_source` 需要检查内联源码是否存在，且可从命令末尾解析出额外的模块选择，所以必须在最终确定顶层之前调用。
+
+`resolve_prepared` 仅对已就绪的输入检查来源、查找头文件并在需要时推断唯一顶层。解析选项前把内联文本的所有权交给 Plan，解析后交还局部 Side 完成顶层解析，再移动到最终 Plan。整个查询复用同一份转换结果，不会重复调用 rtlil::mapped，也不会让当前查询消耗后续查询的原始输入。其他入口继续通过 `resolve` 先准备再解析。

@@ -83,8 +83,13 @@ static NS: [AtomicU64; LABELS.len()] = [const { AtomicU64::new(0) }; LABELS.len(
 thread_local! {static NESTED:Cell<u64>=const {Cell::new(0)};}
 pub struct Span(Option<(Stage, Instant, u64)>);
 #[inline]
+pub(crate) fn enabled() -> bool {
+    *ENABLED.get_or_init(|| std::env::var("LOGICSAT_PROFILE").as_deref() == Ok("1"))
+}
+
+#[inline]
 pub fn start(stage: Stage) -> Span {
-    let enabled = *ENABLED.get_or_init(|| std::env::var("LOGICSAT_PROFILE").as_deref() == Ok("1"));
+    let enabled = enabled();
     if enabled {
         match stage {
             Stage::Search => {

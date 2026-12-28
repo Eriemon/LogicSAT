@@ -213,7 +213,20 @@ impl<'a> Design<'a> {
     }
 
     pub fn parse(text: &'a str, top: &str, fault: bool) -> Res<Self> {
-        let t = lex(text, top, fault)?;
+        Self::from_tokens(lex(text, top, fault)?)
+    }
+
+    // Scan the entire second file with its own preprocessor settings.
+    // Only share an ordinary binary combinational module, including its header.
+    pub fn peer(&self, text: &'a str, top: &str, fault: bool) -> Res<Option<Self>> {
+        let tokens = lex(text, top, fault)?;
+        if self.clock.is_empty() && !self.has_x && !self.generated() && self.t == tokens {
+            return Ok(None);
+        }
+        Self::from_tokens(tokens).map(Some)
+    }
+
+    fn from_tokens(t: Vec<&'a str>) -> Res<Self> {
         let mut g = Graph::new();
         let mut p = Parser::new(&t, &mut g, &[], &[]);
         let mut ports = Vec::new();

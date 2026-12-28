@@ -132,6 +132,12 @@ fn needs_digits(token: &str) -> bool {
 
 fn lex(text: &str) -> Res<Vec<String>> {
     let mut tokens = Vec::new();
+    lex_into(text, &mut tokens)?;
+    Ok(tokens)
+}
+
+fn lex_into(text: &str, tokens: &mut Vec<String>) -> Res<()> {
+    let start = tokens.len();
     let mut s = text.trim_start();
     while !s.is_empty() {
         let first = s.as_bytes()[0];
@@ -184,7 +190,7 @@ fn lex(text: &str) -> Res<Vec<String>> {
             }
         }
         let token = s[..end].to_string();
-        if tokens.last().is_some_and(|v: &String| needs_digits(v)) && token != "`" {
+        if tokens.len() > start && tokens.last().is_some_and(|v| needs_digits(v)) && token != "`" {
             if matches!(token.as_str(), "-" | "+") {
                 return Err("place the sign before the sized literal".into());
             }
@@ -194,7 +200,7 @@ fn lex(text: &str) -> Res<Vec<String>> {
         }
         s = s[end..].trim_start();
     }
-    Ok(tokens)
+    Ok(())
 }
 
 // No implicit include search or command execution.
@@ -265,6 +271,7 @@ pub(crate) fn unit(
             "`undef" => {
                 macros.remove(fields.next().ok_or("expected undef")?);
             }
+            _ if !line.contains('`') => lex_into(line, &mut output)?,
             _ => {
                 let mut it = lex(line)?.into_iter();
                 while let Some(tok) = it.next() {

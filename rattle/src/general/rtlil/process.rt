@@ -71,7 +71,11 @@ fn assign_word(out: &mut Drivers, widths: &Widths, dst: String, data: String) ->
             .map(|i| if (lo..=hi).contains(&i) { '1' } else { '0' })
             .collect();
         let mask = format!("{width}'b{mask}");
-        let shift = format!("((({{{data}}} >> {offset}) | {width}'b0) << {lo})");
+        // The concatenation keeps the source unsigned, and the width
+        // constant still widens it before the destination shift.
+        let field = if offset == 0 { format!("{{{data}}}") } else { format!("({{{data}}} >> {offset})") };
+        let wide = format!("({field} | {width}'b0)");
+        let shift = if lo == 0 { wide } else { format!("({wide} << {lo})") };
         let value = format!("((({old}) & ~{mask}) | ({shift} & {mask}))");
         if value.len() > 1_000_000 {
             return Err("RTLIL slice expansion limit".into());

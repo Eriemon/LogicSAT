@@ -133,6 +133,19 @@ def adversarial(tmp):
     for source in ["", "assign y=missing;", "assign y=a; assign y=b;"]:
         b.write_text(head + source + " endmodule")
         execute(RATTLE, args, [], 2)
+        # Matching tokens must not turn invalid RTL into a proof.
+        for extra in ([], ["-timeout", "10"]):
+            execute(RATTLE, ["equiv", "m", str(b), "--", str(b), "-verify", *extra], [], 2)
+    for extra in ([], ["-timeout", "10"]):
+        b.write_text("// candidate\n" + a.read_text())
+        execute(RATTLE, args + extra, ["EQUIVALENT"])
+        b.write_text(a.read_text() + "\n" + a.read_text())
+        execute(RATTLE, args + extra, [], 2)
+        b.write_bytes(a.read_bytes() + b"\n// \xff")
+        execute(RATTLE, args + extra, [], 2)
+    # The selected module can differ even with the same source file.
+    execute(RATTLE, ["equiv", "shift32", GATE, "--", GATE, "-DINJECT_FAULT=1", "-verify"],
+            ["COUNTEREXAMPLE"], 1)
     b.write_text(head + "assign y=b+a; endmodule")
     execute(RATTLE, args, ["EQUIVALENT"])
     execute(RATTLE, args + ["-not-a-flag"], [], 2)

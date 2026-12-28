@@ -176,6 +176,12 @@ fn prepare_il(side: &mut Side) -> Res<()> {
 
 fn resolve(side: &mut Side) -> Res<()> {
     prepare_il(side)?;
+    resolve_prepared(side)
+}
+
+// A SAT plan may select a module after parsing the options. Only finish
+// source resolution here; the caller already lowered this side once.
+fn resolve_prepared(side: &mut Side) -> Res<()> {
     if side.sources.is_empty() && side.inline.is_none() {
         return Err("specify RTL files".into());
     }
@@ -1046,14 +1052,16 @@ pub fn yosys(text: &str) -> Res<Vec<Plan>> {
                     let mut args = vec!["sat".to_string(), side.top.clone()];
                     args.extend(side.sources.clone());
                     args.extend(flags);
-                    let mut plan = Plan::parse_with_source(&args, side.inline.clone())?;
+                    let mut plan = Plan::parse_with_source(&args, side.inline.take())?;
                     if plan.left.len() == side.sources.len() + 1 {
                         side.top = plan.left.pop().unwrap();
                     }
                     if plan.left != side.sources || !plan.right.is_empty() {
                         return Err("select exactly one SAT module".into());
                     }
-                    resolve(&mut side)?;
+                    side.inline = plan.inline.take();
+                    resolve_prepared(&mut side)?;
+                    plan.inline = side.inline;
                     if miter.is_some() && side.top != current.top {
                         return Err("select the constructed miter".into());
                     }

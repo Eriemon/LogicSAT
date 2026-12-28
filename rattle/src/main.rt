@@ -146,8 +146,9 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     if deadline.is_some() && (!a.small_comb() || depth != 0 || induct) {
         return Err("use general timed query".into());
     }
-    let b = Design::parse(gate, &args[1], fault)?;
-    if deadline.is_some() && (!b.small_comb() || !a.small_pair(&b)) {
+    let peer = a.peer(gate, &args[1], fault)?;
+    let b = peer.as_ref().unwrap_or(&a);
+    if deadline.is_some() && (!b.small_comb() || !a.small_pair(b)) {
         return Err("use general timed query".into());
     }
     check_time()?;
@@ -159,6 +160,15 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     let mut g = Graph::new();
     g.deadline = deadline;
     g.output_x = undef && !seq && (a.has_x || b.has_x);
+    if peer.is_none() {
+        // Identical tokens still require a successful elaboration, including
+        // the driver, output completeness and index checks inside frame.
+        let pins = inputs(&mut g, &a, reset, false);
+        a.frame(&mut g, &pins, &[])?;
+        check_time()?;
+        println!("s EQUIVALENT");
+        return Ok(0);
+    }
     // For generated reduction networks a modular identity may discharge
     // every output before any carry chain is needed. This is proof-only.
     if !seq && a.generated() && b.generated() {
@@ -169,7 +179,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         let pins = inputs(&mut abstract_graph, &a, reset, false);
         // A rejected construct needs the general frontend. Retrying the
         // same limited parser with concrete adders repeats both expansions.
-        let (l, r) = pair(&mut abstract_graph, &a, &b, &pins, &[], &[])?;
+        let (l, r) = pair(&mut abstract_graph, &a, b, &pins, &[], &[])?;
         if mismatch(&mut abstract_graph, &l.out, &r.out) == 0 {
             check_time()?;
             println!("s EQUIVALENT");
@@ -180,14 +190,14 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         check_time()?;
     }
     let mut qa = if seq { reset_state(&a, reset)? } else { Vec::new() };
-    let mut qb = if seq { reset_state(&b, reset)? } else { Vec::new() };
+    let mut qb = if seq { reset_state(b, reset)? } else { Vec::new() };
     if induct {
         if a.state != b.state { return Err("state widths differ".into()); }
         let mask = toggle(qb, &qa);
         let x = inputs(&mut g, &a, reset, false);
         qa = free(&mut g, &a.state);
         qb = toggle(qa.clone(), &mask);
-        let (l, r) = pair(&mut g, &a, &b, &x, &qa, &qb)?;
+        let (l, r) = pair(&mut g, &a, b, &x, &qa, &qb)?;
         let out = mismatch(&mut g, &l.out, &r.out);
         let step = mismatch(&mut g, &l.next, &toggle(r.next, &mask));
         let bad = g.or(out, step);
@@ -201,7 +211,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     let mut frames = Vec::new();
     for frame in 1..=depth.max(1) {
         let x = inputs(&mut g, &a, reset, false);
-        let (l, r) = pair(&mut g, &a, &b, &x, &qa, &qb)?;
+        let (l, r) = pair(&mut g, &a, b, &x, &qa, &qb)?;
         let diff = mismatch(&mut g, &l.out, &r.out);
         check_time()?;
         // For wide data selected by one control, prove both cofactors.
@@ -262,9 +272,12 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    // A declined query has produced no output and consumed no stdin.
-    // Profiling needs the general engine's complete stage counters.
-    if env::var("LOGICSAT_PROFILE").as_deref() != Ok("1") {
+    // Do not construct a fast-path error for scripts, BLIF or bounded
+    // queries. A declined query has produced no output or consumed stdin.
+    let dimacs = args.len() == 2 && args[0] == "sat";
+    let pair = args.len() >= 5 && matches!(args[0].as_str(), "equiv" | "induct")
+        && args[3] == "--" && !args.get(5).is_some_and(|s| s == "-timeout");
+    if (dimacs || pair) && env::var("LOGICSAT_PROFILE").as_deref() != Ok("1") {
         if let Ok(code) = run(&args, None) { process::exit(code); }
     }
     process::exit(general::run(args));
