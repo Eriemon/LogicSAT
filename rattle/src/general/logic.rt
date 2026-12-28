@@ -272,33 +272,34 @@ impl Logic {
         if c == ZERO {
             return b.to_vec();
         }
-        a.iter()
-            .zip(b)
-            .map(|(&x, &y)| {
-                let one = self.select(c, x.one, y.one);
-                if x.known() && y.known() && c.known() {
-                    Bit::bool(one)
-                } else {
-                    let bit = Bit {
-                        one,
-                        zero: self.select(c, x.zero, y.zero),
-                    };
-                    // EQY wildcard mode keeps the original rails for matching
-                    // independent free bits on the implementation side.
-                    if self.undef && !self.gold_x && c.known() && !bit.known() && bit != X {
-                        let valid = self.select(c, self.defined(x), self.defined(y));
-                        if valid == T {
-                            return Bit::bool(one);
-                        }
-                        if valid == F {
-                            return X;
-                        }
-                        self.data.borrow_mut().valid.insert(bit, valid);
-                    }
-                    bit
+        a.iter().zip(b).map(|(&x, &y)| self.mux_bit(c, x, y)).collect()
+    }
+    #[inline]
+    pub fn mux_bit(&self, c: Bit, x: Bit, y: Bit) -> Bit {
+        if c == ONE { return x; }
+        if c == ZERO { return y; }
+        let one = self.select(c, x.one, y.one);
+        if x.known() && y.known() && c.known() {
+            Bit::bool(one)
+        } else {
+            let bit = Bit {
+                one,
+                zero: self.select(c, x.zero, y.zero),
+            };
+            // EQY wildcard mode keeps the original rails for matching
+            // independent free bits on the implementation side.
+            if self.undef && !self.gold_x && c.known() && !bit.known() && bit != X {
+                let valid = self.select(c, self.defined(x), self.defined(y));
+                if valid == T {
+                    return Bit::bool(one);
                 }
-            })
-            .collect()
+                if valid == F {
+                    return X;
+                }
+                self.data.borrow_mut().valid.insert(bit, valid);
+            }
+            bit
+        }
     }
     pub fn bit(&self, op: &str, a: Bit, b: Bit) -> Bit {
         match op {

@@ -187,7 +187,8 @@ def unpack(record):
     for key, ext in record["formats"].items():
         if ext not in ("sv", "v", "cnf", "drup", "lrat"):
             raise ValueError(ext)
-        raw = record[key].encode("utf-8")
+        value = record[key]
+        raw = value if isinstance(value, bytes) else value.encode("utf-8")
         path = "files/" + sha256(raw).hexdigest() + "." + ext
         tokens["@" + key] = path
         payloads[path] = raw
@@ -302,6 +303,28 @@ def inputs(group="original"):
     return Path(_temporary(group).name)
 
 
+def streamed_records(stream):
+    """Read a metadata line followed by exact UTF-8 byte spans."""
+    def read(size):
+        if type(size) is not int or size < 0:
+            raise ValueError("invalid inline byte count")
+        data = stream.read(size)
+        if len(data) != size:
+            raise ValueError("incomplete inline file")
+        return data
+
+    def attach(row):
+        for key in row["formats"]:
+            row[key] = read(row[key])
+        if "mapping" in row:
+            attach(row["mapping"])
+
+    for line in stream:
+        row, size = json.loads(line)
+        attach(row)
+        yield row, None if size is None else read(size)
+
+
 @lru_cache(maxsize=2)
 def _temporary(group, mode="--run"):
     """Expand one test population into a private, process-lifetime directory."""
@@ -323,7 +346,10 @@ def _temporary(group, mode="--run"):
         owner = tempfile.TemporaryDirectory(prefix=prefix)
     dest = Path(owner.name)
     (dest / "files").mkdir()
-    if mode == "--repair-pairs":
+    source_only = mode == "--inline-bytes" and group == "original" and "--sources" in sys.argv[4:]
+    if mode == "--inline-bytes":
+        records = streamed_records(sys.stdin.buffer)
+    elif mode == "--repair-pairs":
         records = (json.loads(line) for line in sys.stdin.buffer)
     else:
         doc = json.load(sys.stdin.buffer) if mode == "--repair-input" else json.loads(OUTPUT.read_bytes())
@@ -338,18 +364,20 @@ def _temporary(group, mode="--run"):
         for record, original_source in records:
             row, data = unpack(record)
             if group == "repairs":
-                source = original_source.encode()
+                source = original_source if isinstance(original_source, bytes) else original_source.encode()
                 row["origin"]["source"] = "files/" + sha256(source).hexdigest() + ".sv"
             if row["id"] in seen:
                 raise ValueError(row["id"])
             seen.add(row["id"])
-            for key, raw in data.items():
-                if key not in written:
-                    # The per-run directory is private and starts empty.
-                    # Key generation already hashed the complete payload.
-                    with open(directory + key, "xb") as source:
-                        source.write(raw)
-                    written.add(key)
+            # Keep the full manifest and validation. The source-only driver
+            # never opens files used exclusively by labeled tasks.
+            if not source_only or row["task"] == "source":
+                for key, raw in data.items():
+                    if key not in written:
+                        # Keys already cover the complete payload.
+                        with open(directory + key, "xb") as source:
+                            source.write(raw)
+                        written.add(key)
             stream.write(encode(row) + "\n")
     if len(seen) != (1842 if group == "original" else 149):
         raise ValueError("incomplete group")
@@ -360,6 +388,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
     elif len(sys.argv) >= 4 and (sys.argv[1] == "--run" or
+            (sys.argv[1] == "--inline-bytes" and sys.argv[2] in ("repairs", "original")) or
             (sys.argv[1] in ("--repair-input", "--repair-pairs") and sys.argv[2] == "repairs")):
         owner = _temporary(sys.argv[2], sys.argv[1])
         env = dict(os.environ, LOGICSAT_INPUT_DIR=owner.name)

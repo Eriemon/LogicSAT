@@ -419,9 +419,6 @@ fn run() -> Result<bool> {
             if !sources {
                 continue;
             }
-            if rank_repairs {
-                bytes = source_weight(primary, bytes);
-            }
         } else if sources {
             continue;
         }
@@ -433,7 +430,9 @@ fn run() -> Result<bool> {
         }
         if !comb || (row["task"] == "equiv" && row["origin"]["kind"] == "comb") {
             let i = selected.len();
-            if jobs > 1 && !sources {
+            if rank_repairs {
+                bytes = source_weight(field(&row, "file")?, bytes);
+            } else if jobs > 1 && !sources {
                 bytes = input_size(&row)?;
             }
             work.push((i, false, bytes));
@@ -478,6 +477,7 @@ fn run() -> Result<bool> {
             });
         }
     });
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
     for (row, [primary, secondary]) in selected.iter().zip(results) {
         let mut result = primary.into_inner().ok_or("missing worker result")??;
         if !sources && row.get("mapping").is_some() {
@@ -492,8 +492,10 @@ fn run() -> Result<bool> {
         } else {
             counts[1] += 1;
         }
-        println!("{result}");
+        serde_json::to_writer(&mut out, &result)?;
+        out.write_all(b"\n")?;
     }
+    out.flush()?;
     if sources {
         eprintln!(
             "> INFO: [benchmark] mapped_and_checked={} unresolved={} attempted={}",

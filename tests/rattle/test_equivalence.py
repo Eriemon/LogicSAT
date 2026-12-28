@@ -304,6 +304,17 @@ def strict_outputs(tmp):
 def optimization_paths(tmp):
     """Check the timed dispatch, branch overlays, array bounds and mapped names."""
     strict_outputs(tmp)
+    fifo = ["equiv", "fifo4", GOLD, "--", GATE, "-DINJECT_FAULT=1",
+            "-reset", "rst", "1", "-verify", "-seq", "12"]
+    # Delay the first reachable fault to either side of the first window.
+    for delay in (1, 3):
+        guards = [token for i in range(1, delay + 1) for token in ("-set-at", str(i), "push", "0")]
+        _, lines = execute(RATTLE, fifo + guards + ["-set-at", "2", "din", "193",
+                                                   "-set-at", "12", "pop", "0"],
+                           ["COUNTEREXAMPLE"], 1)
+        require("v 2 din 11000001" in lines, lines[:10])
+        replay(tmp, "fifo4", lines, FIRST["fifo4"] + delay)
+    execute(RATTLE, fifo + ["-set", "push", "0"], ["BOUNDED 12"])
     a, b = tmp / "ref.sv", tmp / "candidate.sv"
     args = ["equiv", "m", str(a), "--", str(b), "-verify", "-timeout", "10"]
     # Constant shift stages may be interleaved with a symbolic selector.

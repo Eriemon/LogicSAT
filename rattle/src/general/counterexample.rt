@@ -34,9 +34,7 @@ pub(crate) fn shortest(
     let mut lower = p.skip;
     let mut end = (lower + 8).min(prefix.len());
     loop {
-        let projection =
-            Projection::circuit(&f.operations(), guards, &prefix[lower..end], &[], false);
-        let mut session = projection.session();
+        let mut session = None;
         let mut high = end;
         let mut witness = None;
         while lower < high {
@@ -56,16 +54,21 @@ pub(crate) fn shortest(
                             continue;
                         }
                     }
-                    if probes >= 32 || !session.contains(lit) {
+                    if probes >= 32 {
                         complete = false;
                         break;
                     }
                     probes += 1;
-                    match session.ask_before(&[lit], p.deadline)? {
+                    // A narrow output need not propagate unrelated data
+                    // paths. Keep every environment guard, including later frames.
+                    let mut local_session = Projection::circuit(
+                        &f.operations(), guards, &[lit], &[], true,
+                    ).session();
+                    match local_session.ask_before(&[], p.deadline)? {
                         Answer::Open => return Ok(Answer::Open),
                         Answer::Unsat => (),
                         Answer::Sat(local) => {
-                            let mut m = session.expand(&local);
+                            let mut m = local_session.expand(&local);
                             f.replay(&mut m, goals)?;
                             if first(frames, &m)? != lower { return Err("incorrect first output".into()); }
                             return Ok(Answer::Sat(m));
@@ -84,11 +87,16 @@ pub(crate) fn shortest(
             } else {
                 end - 1
             };
-            match session.ask_before(&[prefix[probe]], p.deadline)? {
+            // Build the shared window only if the leaf checks did not
+            // cover this frame. Keep the same lower bound for binary search.
+            let shared = session.get_or_insert_with(|| {
+                Projection::circuit(&f.operations(), guards, &prefix[lower..end], &[], false).session()
+            });
+            match shared.ask_before(&[prefix[probe]], p.deadline)? {
                 Answer::Unsat => lower = probe + 1,
                 Answer::Open => return Ok(Answer::Open),
                 Answer::Sat(local) => {
-                    let mut m = session.expand(&local);
+                    let mut m = shared.expand(&local);
                     f.replay(&mut m, goals)?;
                     high = first(frames, &m)?;
                     if high < lower || high > probe {

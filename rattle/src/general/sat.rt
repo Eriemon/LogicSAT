@@ -959,11 +959,6 @@ impl Session {
         }
     }
 
-    // Simplification can remove a component from the combined root.
-    pub(crate) fn contains(&self, lit: Lit) -> bool {
-        self.projection.dense.get(lit.unsigned_abs() as usize).is_some_and(|&id| id != 0)
-    }
-
     /// A previously validated model for this immutable session is an
     /// immediate witness if every assumption (including the prefix) holds.
     pub fn covers(&self, model: &[bool], assumptions: &[Lit]) -> bool {
