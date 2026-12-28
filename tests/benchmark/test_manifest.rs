@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -33,14 +33,37 @@ fn artifact(path: &str) -> Result<u64> {
     Ok(meta.len())
 }
 
+// Private anonymous files avoid waking the producer for every pipe buffer.
+// Each verification starts at offset zero after all writes have completed.
+#[cfg(target_os = "linux")]
+fn memory_file() -> Option<File> {
+    use std::os::fd::FromRawFd;
+    unsafe extern "C" {
+        fn memfd_create(name: *const std::ffi::c_char, flags: u32) -> i32;
+    }
+    // SAFETY: the name is NUL terminated. MFD_CLOEXEC prevents leakage
+    // across concurrent spawns. A successful call transfers a new fd.
+    let fd = unsafe { memfd_create(c"logicsat-blif".as_ptr(), 1) };
+    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+}
+
 // Compare a materialized BLIF stream twice in fresh processes. In the
 // second copy invert the driver of one actual observable output.
 fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -> Result<Value> {
-    let build = Command::new(exe)
-        .args(args)
-        .env_clear()
-        .env("PATH", "/missing")
-        .output()?;
+    let mut exporter = Command::new(exe);
+    exporter.args(args).env_clear().env("PATH", "/missing");
+    #[cfg(target_os = "linux")]
+    let mut file = memory_file();
+    #[cfg(not(target_os = "linux"))]
+    let mut file: Option<File> = None;
+    let build = if let Some(file) = &mut file {
+        let mut output = exporter.stdout(file.try_clone()?).output()?;
+        file.rewind()?;
+        file.read_to_end(&mut output.stdout)?;
+        output
+    } else {
+        exporter.output()?
+    };
     if !build.status.success() {
         return Err(format!("{id}: {}", String::from_utf8_lossy(&build.stderr)).into());
     }
@@ -51,7 +74,7 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
         .and_then(|s| s.strip_prefix(".model "))
         .ok_or("missing BLIF top")?
         .to_string();
-    let check = |text: &str| -> Result<std::process::Output> {
+    let mut check = |text: &str, change: Option<usize>| -> Result<std::process::Output> {
         let mut cmd = Command::new(exe);
         cmd.arg("equiv-blif")
             .args(&args[1..])
@@ -59,6 +82,22 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
             .env("PATH", "/missing")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // A verifier exits before the next change. Reuse only the bytes,
+        // never a proof, process or verdict. Variable-length covers shift
+        // the tail, so update the entire suffix in that case.
+        if let Some(file) = &mut file {
+            if let Some(pos) = change {
+                file.seek(SeekFrom::Start(pos as u64))?;
+                if file.metadata()?.len() == text.len() as u64 {
+                    file.write_all(&text.as_bytes()[pos..pos + 1])?;
+                } else {
+                    file.write_all(&text.as_bytes()[pos..])?;
+                    file.set_len(text.len() as u64)?;
+                }
+            }
+            file.rewind()?;
+            return Ok(cmd.stdin(file.try_clone()?).output()?);
+        }
         // Avoid the repeated hand-offs of a small pipe for large networks.
         // Close both parent descriptors before waiting, even on a short write.
         #[cfg(unix)]
@@ -81,7 +120,7 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
         sent?;
         Ok(result)
     };
-    let reply = check(&net)?;
+    let reply = check(&net, None)?;
     let output = String::from_utf8(reply.stdout)?;
     let observed = if !reply.status.success() {
         "error"
@@ -129,7 +168,7 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
     } else {
         return Err("unexpected output cover".into());
     }
-    let negative = check(&net)?;
+    let negative = check(&net, Some(offset))?;
     let rejected = negative.status.code() == Some(1)
         && String::from_utf8(negative.stdout)?
             .lines()

@@ -135,10 +135,15 @@ fn cut(ops: &[Op], root: Lit) -> ([Lit; 4], usize) {
                 if count == 4 {
                     continue 'candidate;
                 }
-                next[count] = child;
+                // Removing one leaf preserves the order of the others.
+                let mut at = count;
+                while at > 0 && next[at - 1] > child {
+                    next[at] = next[at - 1];
+                    at -= 1;
+                }
+                next[at] = child;
                 count += 1;
             }
-            next[..count].sort_unstable();
             leaves = next;
             len = count;
             changed = true;
@@ -186,6 +191,36 @@ fn write_node(out: &mut impl Write, id: Lit) -> io::Result<()> {
     out.write_all(&buf[pos - 2..])
 }
 
+// Four groups of four minterms cover all 65536 four-input functions.
+// Each fragment retains ascending row order, including empty groups.
+fn fragments(rows: &[[u8; 7]; 16]) -> [[[u8; 28]; 16]; 4] {
+    let mut parts = [[[0; 28]; 16]; 4];
+    for group in 0..4 {
+        for mask in 1usize..16 {
+            let mut end = 0;
+            for j in 0..4 {
+                if mask & (1 << j) != 0 {
+                    parts[group][mask][end..end + 7].copy_from_slice(&rows[group * 4 + j]);
+                    end += 7;
+                }
+            }
+        }
+    }
+    parts
+}
+
+#[inline]
+fn write_four(out: &mut impl Write, parts: &[[[u8; 28]; 16]; 4], mut bits: u16) -> io::Result<()> {
+    for group in parts {
+        let nibble = bits & 15;
+        if nibble != 0 {
+            out.write_all(&group[nibble as usize][..7 * nibble.count_ones() as usize])?;
+        }
+        bits >>= 4;
+    }
+    Ok(())
+}
+
 fn emit(b: &Boundary, ops: &[Op], top: &str) -> Res<()> {
     let _span = crate::general::profile::start(crate::general::profile::Stage::BlifWrite);
     let names: HashMap<_, _> = b.inputs.iter().map(|(n, &k)| (k, n)).collect();
@@ -226,6 +261,7 @@ fn emit(b: &Boundary, ops: &[Op], top: &str) -> Res<()> {
             line[end + 1] = b'\n';
         }
     }
+    let parts = (cells.len() > 1024).then(|| fragments(&rows[4]));
     let mut out = io::BufWriter::with_capacity(if cells.len() > 1024 { 65536 } else { 8192 }, io::stdout().lock());
     let write_net = || -> io::Result<()> {
         writeln!(out, ".model {top}")?;
@@ -250,6 +286,12 @@ fn emit(b: &Boundary, ops: &[Op], top: &str) -> Res<()> {
             write_node(&mut out, id)?;
             out.write_all(b"\n")?;
             let mut bits = simulate(ops, id, pins).map_err(io::Error::other)?;
+            if width == 4 {
+                if let Some(table) = &parts {
+                    write_four(&mut out, table, bits)?;
+                    continue;
+                }
+            }
             let bytes = if width == 0 { 2 } else { width + 3 };
             while bits != 0 {
                 let row = bits.trailing_zeros() as usize;
@@ -384,9 +426,20 @@ fn next_line<'a>(src: &mut &'a str) -> Option<&'a str> {
 fn read_cover(src: &mut &str, width: usize) -> Res<u16> {
     let mut table = 0;
     let stride = width + 3;
+    let base = [0u16, 0x5555, 0x1111, 0x0101, 1][width];
     while !src.starts_with('.') {
         let bytes = src.as_bytes();
         if width != 0 && bytes.len() >= stride && &bytes[width..stride] == b" 1\n" {
+            if width == 4 {
+                let packed = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) ^ 0x30303030;
+                if packed & 0xfefefefe == 0 {
+                    // Gather four low bits in pin order into the high byte.
+                    let row = packed.wrapping_mul(0x01020408) >> 24;
+                    table |= 1 << row;
+                    *src = &src[stride..];
+                    continue;
+                }
+            }
             let mut row = 0;
             let mut binary = true;
             for (i, &ch) in bytes[..width].iter().enumerate() {
@@ -396,7 +449,7 @@ fn read_cover(src: &mut &str, width: usize) -> Res<u16> {
             }
             if binary {
                 // Signature repeats the same function over all 16 lanes.
-                table |= [0u16, 0x5555, 0x1111, 0x0101, 1][width] << row;
+                table |= base << row;
                 *src = &src[stride..];
                 continue;
             }
