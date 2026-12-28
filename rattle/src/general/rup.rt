@@ -94,10 +94,25 @@ impl Checker {
                 self.scratch.push(v);
             }
         }
-        self.scratch.sort_unstable();
-        self.scratch.dedup();
-        if self.scratch.windows(2).any(|w| w[0] ^ 1 == w[1]) {
-            return;
+        // Propagation already removed permanent literals. Distinct short
+        // rows need only the original unsigned key order for the watches.
+        match self.scratch.as_mut_slice() {
+            [] | [_] => {}
+            [a, b] if *a >> 1 != *b >> 1 => {
+                if *a > *b { std::mem::swap(a, b); }
+            }
+            [a, b, c] if *a >> 1 != *b >> 1 && *a >> 1 != *c >> 1 && *b >> 1 != *c >> 1 => {
+                if *a > *b { std::mem::swap(a, b); }
+                if *b > *c { std::mem::swap(b, c); }
+                if *a > *b { std::mem::swap(a, b); }
+            }
+            row => {
+                row.sort_unstable();
+                self.scratch.dedup();
+                if self.scratch.windows(2).any(|w| w[0] ^ 1 == w[1]) {
+                    return;
+                }
+            }
         }
         match &self.scratch[..] {
             [] => self.closed = true,

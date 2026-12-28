@@ -373,11 +373,25 @@ def optimization_paths(tmp):
             execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
 
     a.write_text("module m(input a,b,output y); assign y=a&b; endmodule")
+    # Every input assignment is visible with -show-ports. With only y,
+    # three assignments collapse to one observation and must not repeat.
+    _, lines = execute(RATTLE, ["sat", "m", a, "-all", "-show-ports"], ["SATISFIABLE"] * 4)
+    models = [tuple(lines[i+1:i+4]) for i, line in enumerate(lines) if line == "s SATISFIABLE"]
+    expected = {(f"v 1 a {x}", f"v 1 b {y}", f"v 1 y {x & y}") for x in range(2) for y in range(2)}
+    require(set(models) == expected and lines[-1] == "c EXHAUSTED 4", lines)
+    _, lines = execute(RATTLE, ["sat", "m", a, "-all", "-show", "y"], ["SATISFIABLE"] * 2)
+    require({line for line in lines if line.startswith("v ")} == {"v 1 y 0", "v 1 y 1"}
+            and lines[-1] == "c EXHAUSTED 2", lines)
+
     blif = subprocess.check_output([RATTLE, "blif", "m", a], timeout=15)
     # Net identifiers are hints, never aliases or evidence of equivalence.
     prefix = b".model m\n.inputs i_a_0 i_b_0\n.outputs o_y_0\n"
     body = b".names i_a_0 n2\n1 1\n.names i_b_0 n02\n1 1\n.names n2 n02 o_y_0\n11 1\n.end\n"
-    for data, rc in ((blif, 0), (prefix + body, 0), (prefix + body.replace(b"n02", b"n2"), 2),
+    spaced = "\n".join("\u2003" + line + "\t" for line in blif.decode().splitlines()).encode()
+    for data, rc in ((blif, 0), (spaced, 0), (prefix + body, 0),
+                     (prefix + body.replace(b"n02", b"n+2"), 0),
+                     (prefix + body.replace(b"n02", b"n222222222222222222222222"), 0),
+                     (prefix + body.replace(b"n02", b"n2"), 2),
                      (prefix + body.replace(b"11 1", b"1- 1"), 1),
                      (prefix + body.replace(b"11 1", b"z0 1"), 2)):
         r = subprocess.run([RATTLE, "equiv-blif", "m", a], input=data, capture_output=True, timeout=15)

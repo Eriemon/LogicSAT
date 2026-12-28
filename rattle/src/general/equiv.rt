@@ -1189,10 +1189,14 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
                 inputs.push(id);
             }
         }
-        if inputs.iter().all(|&id| observed.iter().any(|b| b.one.abs() as usize == id)) {
+        if observed.iter().all(|b| b.known())
+            && inputs.iter().all(|&id| observed.iter().any(|b| b.one.abs() as usize == id))
+        {
             candidates = 0..(1usize << inputs.len());
         }
     }
+    let full_inputs = !candidates.is_empty();
+    let original_rows = db.len();
     for i in 0..p.limit {
         // Try corner assignments only as witnesses. Every candidate goes
         // through full graph evaluation and every emitted clause is checked.
@@ -1207,9 +1211,11 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
                 for (j, &id) in inputs.iter().enumerate() {
                     m[id] = bits >> j & 1 != 0;
                 }
-                // Check all projection blocks, including the first SAT model.
-                if f.replay(&mut m, &goals).is_ok()
-                    && db.iter().rev().all(|row| row.iter().any(|&l| sat::holds(&m, l)))
+                // The counter never revisits an input word. Only the first
+                // (SAT-selected) model can coincide with a later candidate.
+                if db[original_rows].iter().any(|&l| sat::holds(&m, l))
+                    && f.replay(&mut m, &goals).is_ok()
+                    && db[..original_rows].iter().all(|row| row.iter().any(|&l| sat::holds(&m, l)))
                 {
                     witness = Some(Verdict::Model(m));
                     break;
@@ -1328,33 +1334,33 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
                     {
                         return Err("counterexample violates original CNF".into());
                     }
-                }
-                println!(
-                    "s {}",
-                    if proof {
-                        "COUNTEREXAMPLE"
-                    } else {
-                        "SATISFIABLE"
-                    }
-                );
-                if proof {
                     p.negative_result.set(true);
                 }
-                let mut block = vec![];
-                for &bit in &observed {
-                    let hi = sat::holds(&model, bit.one);
-                    let lo = sat::holds(&model, bit.zero);
-                    if p.max_unknown && !hi && !lo {
-                        continue;
+                // In this mode all inputs are observed and every other bit
+                // is a deterministic function of them. Blocking the input
+                // word excludes exactly the displayed projection.
+                let block = if full_inputs {
+                    inputs.iter()
+                        .map(|&id| if model[id] { -(id as Lit) } else { id as Lit })
+                        .collect()
+                } else {
+                    let mut block = vec![];
+                    for &bit in &observed {
+                        let hi = sat::holds(&model, bit.one);
+                        let lo = sat::holds(&model, bit.zero);
+                        if p.max_unknown && !hi && !lo {
+                            continue;
+                        }
+                        if hi {
+                            block.push(-bit.one);
+                        } else if lo {
+                            block.push(-bit.zero);
+                        } else {
+                            block.extend([bit.one, bit.zero]);
+                        }
                     }
-                    if hi {
-                        block.push(-bit.one);
-                    } else if lo {
-                        block.push(-bit.zero);
-                    } else {
-                        block.extend([bit.one, bit.zero]);
-                    }
-                }
+                    block
+                };
                 let trace = counterexample::display(p, a, &frames[..count], &model, proof)?;
                 if i == 0 {
                     save_trace(p, &trace)?;

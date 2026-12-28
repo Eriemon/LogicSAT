@@ -168,6 +168,31 @@ pub(crate) fn display(
 ) -> Res<Waves> {
     let mut waves = Waves::new();
     let dump = !p.vcd.is_empty() || !p.json.is_empty();
+    if !proof && !dump && p.limit > 1 && frames.len() == 1 {
+        // Flush per model, preserving both the line protocol and streaming.
+        let mut lines = String::from("s SATISFIABLE\n");
+        for (name, left, right) in &frames[0].display {
+            lines.push_str("v 1 ");
+            lines.push_str(name);
+            if let Some(word) = right {
+                lines.push_str(" gold=");
+                lines.push_str(&show(left, model));
+                lines.push_str(" gate=");
+                lines.push_str(&show(word, model));
+            } else {
+                lines.push(' ');
+                lines.push_str(&show(left, model));
+            }
+            lines.push('\n');
+            if lines.len() >= 8192 {
+                print!("{lines}");
+                lines.clear();
+            }
+        }
+        if !lines.is_empty() { print!("{lines}"); }
+        return Ok(waves);
+    }
+    println!("s {}", if proof { "COUNTEREXAMPLE" } else { "SATISFIABLE" });
     let reset = p.reset.as_ref().filter(|_| proof);
     let clock = design.edge.as_ref().filter(|(name, _)| {
         proof
@@ -215,9 +240,6 @@ pub(crate) fn display(
         }
         let row = &frames[t - 1];
         let mut record = |name: String, value: String| {
-            if !dump {
-                return;
-            }
             let wave = waves.entry(name.clone()).or_default();
             let samples = if clock.is_some() { 2 } else { 1 };
             if t == 1 {
@@ -237,21 +259,23 @@ pub(crate) fn display(
             if let Some(word) = right {
                 let gate = show(word, model);
                 println!("v {t} {name} gold={value} gate={gate}");
-                record(format!("gold.{name}"), value);
-                record(format!("gate.{name}"), gate);
+                if dump {
+                    record(format!("gold.{name}"), value);
+                    record(format!("gate.{name}"), gate);
+                }
             } else if clock.is_some_and(|(pin, _)| pin == name) {
                 println!("v {t} {sample} {value}");
-                record(sample.clone(), value);
+                if dump { record(sample.clone(), value); }
             } else {
                 println!("v {t} {name} {value}");
-                record(name.clone(), value);
+                if dump { record(name.clone(), value); }
             }
         }
         if let Some((name, _)) = reset {
             if !row.display.iter().any(|(key, _, _)| key == name) {
                 let value = show(&row.input[name], model);
                 println!("v {t} {name} {value}");
-                record(name.clone(), value);
+                if dump { record(name.clone(), value); }
             }
         }
     }

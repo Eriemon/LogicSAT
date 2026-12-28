@@ -52,17 +52,34 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
         .ok_or("missing BLIF top")?
         .to_string();
     let check = |text: &str| -> Result<std::process::Output> {
-        let mut child = Command::new(exe)
-            .arg("equiv-blif")
+        let mut cmd = Command::new(exe);
+        cmd.arg("equiv-blif")
             .args(&args[1..])
             .env_clear()
             .env("PATH", "/missing")
-            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        child.stdin.take().unwrap().write_all(text.as_bytes())?;
-        Ok(child.wait_with_output()?)
+            .stderr(Stdio::piped());
+        // Avoid the repeated hand-offs of a small pipe for large networks.
+        // Close both parent descriptors before waiting, even on a short write.
+        #[cfg(unix)]
+        if text.len() >= 128 * 1024 {
+            use std::os::fd::OwnedFd;
+            use std::os::unix::net::UnixStream;
+            if let Ok((mut sender, receiver)) = UnixStream::pair() {
+                let child = cmd.stdin(Stdio::from(OwnedFd::from(receiver))).spawn()?;
+                drop(cmd);
+                let sent = sender.write_all(text.as_bytes());
+                drop(sender);
+                let result = child.wait_with_output()?;
+                sent?;
+                return Ok(result);
+            }
+        }
+        let mut child = cmd.stdin(Stdio::piped()).spawn()?;
+        let sent = child.stdin.take().unwrap().write_all(text.as_bytes());
+        let result = child.wait_with_output()?;
+        sent?;
+        Ok(result)
     };
     let reply = check(&net)?;
     let output = String::from_utf8(reply.stdout)?;

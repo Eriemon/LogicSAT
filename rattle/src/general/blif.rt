@@ -13,7 +13,7 @@ type Pins = BTreeMap<String, Lit>;
 struct Boundary {
     inputs: Pins,
     outputs: Pins,
-    ops: Vec<Op>,
+    op_count: usize,
     validity: BTreeMap<Lit, String>,
     class: &'static str,
 }
@@ -103,7 +103,7 @@ fn boundary(f: &Logic, d: &Design) -> Res<Boundary> {
     Ok(Boundary {
         inputs,
         outputs,
-        ops: f.operations().to_vec(),
+        op_count: f.operations().len(),
         validity,
         class,
     })
@@ -180,10 +180,10 @@ fn write_node(out: &mut impl Write, id: Lit) -> io::Result<()> {
     out.write_all(&buf[pos - 2..])
 }
 
-fn emit(b: &Boundary, top: &str) -> Res<()> {
+fn emit(b: &Boundary, ops: &[Op], top: &str) -> Res<()> {
     let _span = crate::general::profile::start(crate::general::profile::Stage::BlifWrite);
     let names: HashMap<_, _> = b.inputs.iter().map(|(n, &k)| (k, n)).collect();
-    let mut live = vec![false; b.ops.len()];
+    let mut live = vec![false; ops.len()];
     for l in b.outputs.values() {
         live[l.unsigned_abs() as usize] = true;
     }
@@ -192,13 +192,13 @@ fn emit(b: &Boundary, top: &str) -> Res<()> {
         if !live[k] {
             continue;
         }
-        if matches!(b.ops[k], Op::Input) {
+        if matches!(ops[k], Op::Input) {
             if !names.contains_key(&(k as Lit)) {
                 return Err("unbound formal input".into());
             }
             continue;
         }
-        let (leaves, width) = cut(&b.ops, k as Lit);
+        let (leaves, width) = cut(ops, k as Lit);
         for &i in &leaves[..width] {
             live[i as usize] = true;
         }
@@ -234,15 +234,16 @@ fn emit(b: &Boundary, top: &str) -> Res<()> {
             let pins = &leaves[..width];
             out.write_all(b".names")?;
             for &l in pins {
-                if matches!(b.ops[l as usize], Op::Input) {
-                    write!(out, " {}", names[&l])?;
+                if matches!(ops[l as usize], Op::Input) {
+                    out.write_all(b" ")?;
+                    out.write_all(names[&l].as_bytes())?;
                 } else {
                     write_node(&mut out, l)?;
                 }
             }
             write_node(&mut out, id)?;
             out.write_all(b"\n")?;
-            let mut bits = simulate(&b.ops, id, pins).map_err(io::Error::other)?;
+            let mut bits = simulate(ops, id, pins).map_err(io::Error::other)?;
             let bytes = if width == 0 { 2 } else { width + 3 };
             while bits != 0 {
                 let row = bits.trailing_zeros() as usize;
@@ -339,19 +340,37 @@ fn cover(line: &str, width: usize) -> Res<u16> {
 
 // Only canonical decimal names can use the array. Names like n01 and
 // n+1 are distinct BLIF nets even if they suggest the same proof hint.
+#[inline]
 fn net_index(name: &str, len: usize) -> Option<usize> {
-    let digits = name.strip_prefix('n')?;
-    if !matches!(digits.as_bytes().first(), Some(b'1'..=b'9')) {
+    let bytes = name.as_bytes();
+    // Nine decimal digits fit even on a 32-bit host. Longer numbers
+    // cannot be indices in the bounded graph and retain their full name.
+    if bytes.len() > 10 || !matches!(bytes, [b'n', b'1'..=b'9', ..]) {
         return None;
     }
-    digits.parse::<usize>().ok().filter(|&k| k < len)
+    let mut index = 0;
+    for &ch in &bytes[1..] {
+        let digit = ch.wrapping_sub(b'0');
+        if digit > 9 { return None; }
+        index = index * 10 + digit as usize;
+    }
+    (index < len).then_some(index)
 }
 
 fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
     let _span = crate::general::profile::start(crate::general::profile::Stage::BlifCheck);
     let mut lines = src
         .lines()
-        .map(str::trim)
+        .map(|line| {
+            let bytes = line.as_bytes();
+            if bytes.first().is_some_and(u8::is_ascii_graphic)
+                && bytes.last().is_some_and(u8::is_ascii_graphic)
+            {
+                line
+            } else {
+                line.trim()
+            }
+        })
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .peekable();
     if lines.next() != Some(format!(".model {top}").as_str()) {
@@ -369,8 +388,11 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
     let mut nets: HashMap<&str, Lit> = b.inputs.iter().map(|(n, &v)| (n.as_str(), v)).collect();
     // A zero slot means not yet driven. Valid literals are nonzero.
     // No interface pin uses the n<decimal> internal namespace.
-    let mut numbered = vec![0; b.ops.len().min(src.len())];
+    let mut numbered = vec![0; b.op_count.min(src.len())];
     nets.reserve(b.outputs.len());
+    // The graph is append-only. Keep the original prefix for every
+    // hint and release the borrow before encoding an unmatched LUT.
+    let mut ops = f.operations();
     let mut checked = 0;
     let mut luts = 0;
     let mut wide = 0;
@@ -412,19 +434,20 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
         let hint = slot.map(|i| i as Lit)
             .or_else(|| name.strip_prefix('n')?.parse::<Lit>().ok())
             .filter(|&i| {
-                i > 1 && (i as usize) < b.ops.len() && !matches!(b.ops[i as usize], Op::Input)
+                i > 1 && (i as usize) < b.op_count && !matches!(ops[i as usize], Op::Input)
             });
         let output = if slot.is_some() { None } else { b.outputs.get(name).copied() };
         let expected = output.or(hint);
         let value = if let Some(l) =
-            expected.filter(|&l| signature(&b.ops, l, pins, &mut 96) == Some(table))
+            expected.filter(|&l| signature(&ops[..b.op_count], l, pins, &mut 96) == Some(table))
         {
             checked += 1;
             l
         } else {
             // An unrelated or changed network can still be equivalent.
             // Encode the actual on-set and let the full miter decide.
-            f.any(
+            drop(ops);
+            let actual = f.any(
                 (0..1usize << pins.len())
                     .filter(|&i| table & (1 << i) != 0)
                     .map(|row| {
@@ -434,7 +457,9 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
                                 .map(|(i, &v)| if row & (1 << i) == 0 { -v } else { v }),
                         )
                     }),
-            )
+            );
+            ops = f.operations();
+            actual
         };
         if output.is_none() {
             luts += 1;
@@ -451,6 +476,7 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
     if lines.next().is_some() {
         return Err("trailing BLIF directives".into());
     }
+    drop(ops);
     let mut differences = Vec::new();
     for (n, &expected) in &b.outputs {
         let &actual = nets
@@ -676,12 +702,12 @@ pub fn run(args: &[String]) -> Res<bool> {
         );
     }
     if args[0] == "blif" {
-        emit(&b, top)?;
+        emit(&b, &f.operations(), top)?;
         Ok(true)
     } else {
         // The graph size gives a bounded allocation hint, not a trust
         // boundary. Keep the independent stream limit and UTF-8 check.
-        let mut bytes = Vec::with_capacity((b.ops.len() * 24).clamp(8192, 64 * 1024 * 1024));
+        let mut bytes = Vec::with_capacity((b.op_count * 24).clamp(8192, 64 * 1024 * 1024));
         io::stdin().lock()
             .take(512 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
