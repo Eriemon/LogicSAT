@@ -427,22 +427,28 @@ struct Eval<'a, 'b> {
     level: usize,
 }
 
-// Generate indices are substituted as plain decimal tokens. Fold only
-// self-determined expressions whose intermediates fit positive signed int.
-// Sized literals, offsets below zero and symbolic expressions keep the
-// full HDL width/sign rules.
-fn decimal_index(e: &Expr, predicate: bool) -> Option<u32> {
+// Generate indices are plain decimal tokens. During execution a bound
+// counter can also supply a concrete 32-bit value. Never fold an unknown
+// bit, a narrower word or an intermediate outside nonnegative signed int.
+fn decimal_index(e: &Expr, predicate: bool, state: Option<&State>) -> Option<u32> {
     match e {
         Expr::Id(raw) if raw.as_bytes().first()?.is_ascii_digit() => {
             raw.parse::<u32>().ok().filter(|&v| v <= i32::MAX as u32)
+        }
+        Expr::Id(id) if !id.starts_with('$') => {
+            let s = state?;
+            let word = s.vars.get(id)?;
+            if word.len() != 32 || s.widths.get(id) != Some(&32) { return None; }
+            let value = integer(word)?;
+            (value <= i32::MAX as u128).then_some(value as u32)
         }
         Expr::Binary(op, a, b) => {
             // Comparisons are one bit. Never treat their result as a
             // 32-bit addend, even when both sides happen to be constants.
             if !predicate && !matches!(op.as_str(), "+"|"-"|"*") { return None; }
             let boolean = matches!(op.as_str(), "&&"|"||");
-            let x = decimal_index(a, boolean)?;
-            let y = decimal_index(b, boolean)?;
+            let x = decimal_index(a, boolean, state)?;
+            let y = decimal_index(b, boolean, state)?;
             let v = match op.as_str() {
                 "+" => x.checked_add(y)?,
                 "-" => x.checked_sub(y)?,
@@ -511,7 +517,7 @@ fn local_step(action: &Action, state: &State) -> bool {
 pub fn static_value(lib: &Library, module: &Module, f: &Logic, e: &Expr) -> Res<usize> {
     // A parameter-free literal bound needs neither an empty Design nor
     // a second signal table. Keep parameter declaration checks otherwise.
-    if let Some(value) = decimal_index(e, true) {
+    if let Some(value) = decimal_index(e, true, None) {
         if !module.names.iter().any(|d| matches!(d.kind.as_str(), "parameter" | "localparam")) {
             return Ok(value as usize);
         }
@@ -566,7 +572,7 @@ fn varname(name: &str, i: isize) -> String {
 
 impl<'a, 'b> Eval<'a, 'b> {
     fn index(&self, e: &Expr, s: &State) -> Res<usize> {
-        if let Some(v) = decimal_index(e, true) { return Ok(v as usize); }
+        if let Some(v) = decimal_index(e, true, Some(s)) { return Ok(v as usize); }
         let v = self.eval(e, s, 0)?;
         integer(&v)
             .and_then(|v| v.try_into().ok())
@@ -574,7 +580,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     fn bound(&self, e: &Expr, s: &State) -> Res<isize> {
-        if let Some(v) = decimal_index(e, true) { return Ok(v as isize); }
+        if let Some(v) = decimal_index(e, true, Some(s)) { return Ok(v as isize); }
         let w = self.eval(e, s, 0)?;
         let v = integer(&w).ok_or("non-constant bound")?;
         if w.len() == 32 {
@@ -694,7 +700,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             if let Expr::Slice(base, row, None) = &**parent {
                 if let Expr::Id(name) = &**base {
                     if s.arrays.contains_key(name) {
-                        let r = if let Some(v) = decimal_index(row, true) {
+                        let r = if let Some(v) = decimal_index(row, true, None) {
                             v as isize
                         } else {
                             let Some(v) = integer(&self.eval(row, s, 0)?) else { return Ok(None); };
@@ -1178,7 +1184,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                 // 32-bit address for a plain decimal packed bit selection.
                 if let (Expr::Id(id), Expr::Id(_), None) = (&**base, &**index, r) {
                     if !s.arrays.contains_key(id) && !s.offsets.contains_key(id) {
-                        if let (Some(k), Some(word)) = (decimal_index(index, false), s.vars.get(id)) {
+                        if let (Some(k), Some(word)) = (decimal_index(index, false, Some(s)), s.vars.get(id)) {
                             if let Some(&bit) = word.get(k as usize) {
                                 return extend(if k == 0 && word.len() > 1 {
                                     f.low(word, 1)
@@ -1186,6 +1192,16 @@ impl<'a, 'b> Eval<'a, 'b> {
                                     vec![bit]
                                 });
                             }
+                        }
+                    }
+                }
+                if let (Expr::Id(id), None) = (&**base, r) {
+                    if let Some(&(lo, hi)) = s.arrays.get(id) {
+                        if let Some(k) = decimal_index(index, false, Some(s)) {
+                            let row = k as isize;
+                            if row < lo || row > hi { return extend(f.unknowns(natural)); }
+                            return extend(s.vars.get(&varname(id, row)).cloned()
+                                .ok_or_else(|| format!("undriven {id}[{row}]"))?);
                         }
                     }
                 }
@@ -1401,7 +1417,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                 // omitted upper bits would be zero on both operands.
                 if op == "==" {
                     if let (Expr::Id(id), Expr::Id(_)) = (&**x, &**y) {
-                        if let (Some(row), Some(word)) = (decimal_index(y, false), s.vars.get(id)) {
+                        if let (Some(row), Some(word)) = (decimal_index(y, false, None), s.vars.get(id)) {
                             if id != "$initstate" && !s.signed.contains(id)
                                 && s.widths.get(id) == Some(&word.len())
                                 && (1..=8192).contains(&word.len())
@@ -1444,7 +1460,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     // nonnegative unsized row numbers. Context has already
                     // performed the left operand's signed or zero extension.
                     if op == "==" && matches!(&**y, Expr::Id(_)) {
-                        if let Some(value) = decimal_index(y, false) {
+                        if let Some(value) = decimal_index(y, false, None) {
                             return extend(vec![index_match(f, &a, value as u128)]);
                         }
                     }
@@ -1842,6 +1858,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     }
                     return Ok(());
                 }
+                let fixed_row = integer(&address);
                 for row in lo..=hi {
                     if row < 0
                         || address.len() < usize::BITS as usize
@@ -1849,9 +1866,10 @@ impl<'a, 'b> Eval<'a, 'b> {
                     {
                         continue;
                     }
-                    let hit = index_match(f, &address, row as u128);
                     let map = if later { &mut s.pending } else { &mut s.vars };
                     let data = map.get_mut(&varname(id, row)).ok_or("undriven array row")?;
+                    if fixed_row.is_some_and(|k| k != row as u128) { continue; }
+                    let hit = if fixed_row.is_some() { ONE } else { index_match(f, &address, row as u128) };
                     for &(dst, value, enabled) in &lanes {
                         let mask = f.mux(hit, &[enabled], &[ZERO])[0];
                         data[dst] = f.mux(mask, &[value], &[data[dst]])[0];
@@ -2214,6 +2232,12 @@ impl<'a, 'b> Eval<'a, 'b> {
                         return Ok(());
                     }
                     self.execute(body, s, clocked)?;
+                    if size == 32 {
+                        if let Some(v) = decimal_index(step, false, Some(s)) {
+                            s.vars.insert(id.clone(), number(v as u128, size));
+                            continue;
+                        }
+                    }
                     let value = self.eval(step, s, size)?;
                     s.vars.insert(id.clone(), fit(value, size));
                 }

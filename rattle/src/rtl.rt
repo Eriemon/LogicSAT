@@ -149,6 +149,11 @@ pub struct Frame {
     pub next: Vec<Word>,
 }
 
+enum Parts {
+    Fixed(usize),
+    Guarded(Vec<(usize, u32)>),
+}
+
 struct Parser<'a, 'b> {
     t: &'b [&'a str],
     i: usize,
@@ -399,7 +404,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     if p.g.deadline.is_some_and(|end| std::time::Instant::now() >= end) {
                         return Err("timed generate expired".into());
                     }
-                    p.vars[k].bits = number(j as u64, 32);
+                    p.set_index(k, j);
                     p.i = body;
                     while !p.take("end") { p.item(true)?; }
                     p.vars.truncate(scope);
@@ -736,15 +741,24 @@ impl<'a, 'b> Parser<'a, 'b> {
                     v.bits.clone()
                 } else {
                     let (n, parts) = self.parts(k, true)?;
-                    let mut r = vec![0; n];
-                    for (offset, en) in parts {
-                        if en == 0 { continue; }
-                        let source = &self.vars[k].bits[offset..offset+n];
-                        if source.contains(&UNKNOWN) { return Err(format!("read before assignment {}", tok)); }
-                        if en == 1 { r.copy_from_slice(source); }
-                        else { r = self.g.select(en, source, &r); }
+                    let source = |offset: usize| {
+                        let bits = &self.vars[k].bits[offset..offset+n];
+                        if bits.contains(&UNKNOWN) { Err(format!("read before assignment {}", tok)) }
+                        else { Ok(bits) }
+                    };
+                    match parts {
+                        Parts::Fixed(offset) => source(offset)?.to_vec(),
+                        Parts::Guarded(choices) => {
+                            let mut r = vec![0; n];
+                            for (offset, en) in choices {
+                                if en == 0 { continue; }
+                                let bits = source(offset)?;
+                                if en == 1 { r.copy_from_slice(bits); }
+                                else { r = self.g.select(en, bits, &r); }
+                            }
+                            r
+                        }
                     }
-                    r
                 };
                 let mut x = Expr::leaf(r);
                 if signed { x.op = "decimal"; }
@@ -755,16 +769,18 @@ impl<'a, 'b> Parser<'a, 'b> {
             let op = self.pop()?;
             let p = prec(op);
             let right = self.expr(p + 1)?;
-            // Zero extension commutes with AND, OR and XOR on unsigned
-            // scalar leaves. Inversion and signed operands need context.
-            if left.n == 1 && right.n == 1 && left.op.is_empty() && right.op.is_empty()
-                && matches!(op, "&"|"|"|"^") {
-                let (x, y) = (left.bits[0], right.bits[0]);
-                left.bits[0] = match op {
-                    "&" => self.g.and(x, y),
-                    "|" => self.g.or(x, y),
-                    _ => self.g.xor(x, y),
-                };
+            // Zero extension commutes with these unsigned operations.
+            // A constant mask adds no gates and preserves construction order.
+            if left.n == right.n && left.op.is_empty() && right.op.is_empty()
+                && matches!(op, "&"|"|"|"^")
+                && (left.n == 1 || right.bits.iter().all(|&b| b <= 1)) {
+                for (x, &y) in left.bits.iter_mut().zip(&right.bits) {
+                    *x = match op {
+                        "&" => self.g.and(*x, y),
+                        "|" => self.g.or(*x, y),
+                        _ => self.g.xor(*x, y),
+                    };
+                }
                 continue;
             }
             let (n, args) = if op == "?" {
@@ -840,21 +856,25 @@ impl<'a, 'b> Parser<'a, 'b> {
         Some((start, count))
     }
 
-    fn parts(&mut self, k: usize, read: bool) -> Res<(usize, Vec<(usize, u32)>)> {
+    fn parts(&mut self, k: usize, read: bool) -> Res<(usize, Parts)> {
         let n = self.vars[k].size;
         let count = self.vars[k].count;
-        let mut offsets = vec![(0, 1)];
-        if self.vars[k].array {
+        let mut offsets = if self.vars[k].array {
             self.eat("[")?;
             let addr = self.expression(0)?;
             self.eat("]")?;
-            offsets = self.indices(&addr, count, read)?;
-            for (a, _) in &mut offsets { *a *= n; }
-        }
-        if !self.take("[") { return Ok((n, offsets)); }
+            let mut rows = self.indices(&addr, count, read)?;
+            for (a, _) in &mut rows { *a *= n; }
+            if !self.take("[") { return Ok((n, Parts::Guarded(rows))); }
+            rows
+        } else {
+            if !self.take("[") { return Ok((n, Parts::Fixed(0))); }
+            Vec::new()
+        };
         if let Some((low, size)) = self.static_part(n) {
+            if !self.vars[k].array { return Ok((size, Parts::Fixed(low))); }
             for (a, _) in &mut offsets { *a += low; }
-            return Ok((size, offsets));
+            return Ok((size, Parts::Guarded(offsets)));
         }
         let index = self.expression(0)?;
         if self.take(":") {
@@ -862,16 +882,18 @@ impl<'a, 'b> Parser<'a, 'b> {
             let low = value(&self.expression(0)?).ok_or("slice bound")?;
             self.eat("]")?;
             if high >= n || low > high { return Err("invalid slice".into()); }
+            if !self.vars[k].array { return Ok((high - low + 1, Parts::Fixed(low))); }
             for (a, _) in &mut offsets { *a += low; }
-            return Ok((high - low + 1, offsets));
+            return Ok((high - low + 1, Parts::Guarded(offsets)));
         }
         self.eat("]")?;
         let bits = self.indices(&index, n, read)?;
+        if !self.vars[k].array { return Ok((1, Parts::Guarded(bits))); }
         let mut parts = Vec::new();
         for (a, en) in offsets {
             for &(b, mask) in &bits { parts.push((a + b, self.g.and(en, mask))); }
         }
-        Ok((1, parts))
+        Ok((1, Parts::Guarded(parts)))
     }
 
     // Both terminals use value zero on X. This makes ordinary word
@@ -889,23 +911,25 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     fn assign(&mut self, continuous: bool) -> Res<()> {
         let concat = self.take("{");
+        let name = self.pop()?;
+        let first = self.find(name)?;
+        let (size, parts) = self.parts(first, false)?;
+        let mut n = width(size)?;
         let mut dest = Vec::new();
-        let mut n = 0;
-        loop {
+        while concat && self.take(",") {
             let name = self.pop()?;
             let k = self.find(name)?;
             let (size, parts) = self.parts(k, false)?;
             n = width(n + size)?;
             dest.push((k, size, parts));
-            if !concat || !self.take(",") { break; }
         }
         if concat { self.eat("}")?; }
         let nba = self.explicit && self.take("<=");
         if !nba { self.eat(if self.sync { "<=" } else { "=" })?; }
         let (rhs, xmask) = if matches!(self.peek(), "'0"|"'1") && self.t.get(self.i+1) == Some(&";") {
             (vec![u32::from(self.pop()? == "'1"); n], 0)
-        } else if self.g.output_x && n == 1 && !concat && self.vars[dest[0].0].kind == "output"
-            && self.vars[dest[0].0].size == 1
+        } else if self.g.output_x && n == 1 && !concat && self.vars[first].kind == "output"
+            && self.vars[first].size == 1
             && self.t[self.i..].iter().take_while(|t| **t != ";").last() == Some(&"1'bx") {
             self.scalar_output()?
         } else {
@@ -913,7 +937,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         };
         self.eat(";")?;
         let mut pos = 0;
-        for (k, n, parts) in dest.into_iter().rev() {
+        for (k, n, parts) in dest.into_iter().rev().chain(std::iter::once((first, size, parts))) {
             let name = self.vars[k].name;
             let v = &mut self.vars[k];
             if (nba && v.kind != "output") || (v.driver == self.driver && v.nba != nba) {
@@ -927,11 +951,27 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             v.driver = self.driver;
             if v.xmask != 0 || xmask != 0 {
-                if parts.as_slice() != [(0, 1)] { return Err("dynamic X write".into()); }
+                let scalar = match &parts {
+                    Parts::Fixed(start) => *start == 0,
+                    Parts::Guarded(choices) => choices.as_slice() == [(0, 1)],
+                };
+                if !scalar { return Err("dynamic X write".into()); }
                 v.xmask = xmask;
             }
             let dst = if self.sync { &mut v.next } else { &mut v.bits };
-            for (start, en) in parts {
+            let choices = match parts {
+                Parts::Fixed(start) => {
+                    let range = &mut dst[start..start+n];
+                    if continuous && range.iter().any(|&bit| bit != UNKNOWN) {
+                        return Err(format!("overlapping or dynamic continuous driver {}", name));
+                    }
+                    range.copy_from_slice(&rhs[pos..pos+n]);
+                    pos += n;
+                    continue;
+                }
+                Parts::Guarded(choices) => choices,
+            };
+            for (start, en) in choices {
                 for i in 0..n {
                     let old = dst[start+i];
                     if continuous && (en != 1 || old != UNKNOWN) {
@@ -953,18 +993,19 @@ impl<'a, 'b> Parser<'a, 'b> {
             b.nba |= a.nba;
             if a.xmask != b.xmask { b.xmask = self.g.mux(s, a.xmask, b.xmask); }
             let (x, y) = if b.state { (&a.next, &mut b.next) } else { (&a.bits, &mut b.bits) };
-            if x == y { continue; }
-            if s > 1 && x.len() >= 8 {
+            if s == 0 || x == y { continue; }
+            if s == 1 {
+                y.copy_from_slice(x);
+                continue;
+            }
+            if x.len() >= 8 {
                 if let Some(sum) = self.g.enabled_add(s, x, y) {
                     *y = sum;
                     continue;
                 }
             }
             for (&l, r) in x.iter().zip(y) {
-                if s == 1 { *r = l; }
-                else if s != 0 {
-                    *r = if l == UNKNOWN || *r == UNKNOWN { UNKNOWN } else { self.g.mux(s, l, *r) };
-                }
+                *r = if l == UNKNOWN || *r == UNKNOWN { UNKNOWN } else { self.g.mux(s, l, *r) };
             }
         }
     }
@@ -987,20 +1028,20 @@ impl<'a, 'b> Parser<'a, 'b> {
                 end.filter(|&i| self.t.get(i) != Some(&"else")
                     || self.t.get(i+1) == Some(&target)).and_then(|_| self.find(target).ok())
             } else { None };
-            let (first, end) = one.map_or((0, self.vars.len()), |k| (k, k+1));
-            let mut yes = self.vars[first..end].to_vec();
+            let mut saved = one.map(|k| self.vars[k].clone());
+            let mut all = if one.is_none() { self.vars.clone() } else { Vec::new() };
             let parent = self.guard;
             self.guard = self.g.and(parent, s);
             self.stmt()?;
             if let Some(k) = one {
-                std::mem::swap(&mut self.vars[k], &mut yes[0]);
+                std::mem::swap(&mut self.vars[k], saved.as_mut().unwrap());
             } else {
-                std::mem::swap(&mut self.vars, &mut yes);
+                std::mem::swap(&mut self.vars, &mut all);
             }
             self.guard = self.g.and(parent, s ^ 1);
             if self.take("else") { self.stmt()?; }
             self.guard = parent;
-            self.merge(&yes, first, s);
+            self.merge(saved.as_ref().map_or(all.as_slice(), std::slice::from_ref), one.unwrap_or(0), s);
         } else if self.take("case") {
             self.eat("(")?;
             let x = self.expression(0)?;
@@ -1051,7 +1092,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let (k, _, end) = self.loop_header("integer")?;
             let body = self.i;
             for j in 0..end {
-                self.vars[k].bits = number(j as u64, 32);
+                self.set_index(k, j);
                 self.i = body;
                 self.stmt()?;
             }
@@ -1060,6 +1101,14 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.vars.truncate(scope);
         } else { self.assign(false)?; }
         Ok(())
+    }
+
+    fn set_index(&mut self, k: usize, value: usize) {
+        let bits = &mut self.vars[k].bits;
+        bits.resize(32, 0);
+        for (i, bit) in bits.iter_mut().enumerate() {
+            *bit = ((value >> i) & 1) as u32;
+        }
     }
 
     fn loop_header(&mut self, kind: &str) -> Res<(usize, usize, usize)> {

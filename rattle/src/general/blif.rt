@@ -363,28 +363,61 @@ fn net_index(name: &str, len: usize) -> Option<usize> {
     (index < len).then_some(index)
 }
 
-fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
-    let _span = crate::general::profile::start(crate::general::profile::Stage::BlifCheck);
-    let mut lines = src
-        .lines()
-        .map(|line| {
-            let bytes = line.as_bytes();
-            if bytes.first().is_some_and(u8::is_ascii_graphic)
-                && bytes.last().is_some_and(u8::is_ascii_graphic)
-            {
-                line
-            } else {
-                line.trim()
+fn next_line<'a>(src: &mut &'a str) -> Option<&'a str> {
+    while !src.is_empty() {
+        let (line, tail) = src.split_once('\n').unwrap_or((*src, ""));
+        *src = tail;
+        let bytes = line.as_bytes();
+        let text = if bytes.first().is_some_and(u8::is_ascii_graphic)
+            && bytes.last().is_some_and(u8::is_ascii_graphic) {
+            line
+        } else {
+            line.trim()
+        };
+        if !text.is_empty() && !text.starts_with('#') { return Some(text); }
+    }
+    None
+}
+
+// Consume complete binary minterms without searching for a line ending.
+// Retain the full cube parser for don't-cares, comments and other spacing.
+fn read_cover(src: &mut &str, width: usize) -> Res<u16> {
+    let mut table = 0;
+    let stride = width + 3;
+    while !src.starts_with('.') {
+        let bytes = src.as_bytes();
+        if width != 0 && bytes.len() >= stride && &bytes[width..stride] == b" 1\n" {
+            let mut row = 0;
+            let mut binary = true;
+            for (i, &ch) in bytes[..width].iter().enumerate() {
+                let bit = ch.wrapping_sub(b'0');
+                if bit > 1 { binary = false; break; }
+                row |= (bit as usize) << i;
             }
-        })
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .peekable();
-    if lines.next() != Some(format!(".model {top}").as_str()) {
+            if binary {
+                // Signature repeats the same function over all 16 lanes.
+                table |= [0u16, 0x5555, 0x1111, 0x0101, 1][width] << row;
+                *src = &src[stride..];
+                continue;
+            }
+        }
+        let mut rest = *src;
+        let Some(line) = next_line(&mut rest) else { break };
+        if line.starts_with('.') { break; }
+        table |= cover(line, width)?;
+        *src = rest;
+    }
+    Ok(table)
+}
+
+fn check(f: &Logic, b: &Boundary, top: &str, mut src: &str) -> Res<bool> {
+    let _span = crate::general::profile::start(crate::general::profile::Stage::BlifCheck);
+    let limit = b.op_count.min(src.len());
+    if next_line(&mut src) != Some(format!(".model {top}").as_str()) {
         return Err("BLIF model mismatch".into());
     }
     for (kind, pins) in [(".inputs", &b.inputs), (".outputs", &b.outputs)] {
-        let mut words = lines
-            .next()
+        let mut words = next_line(&mut src)
             .ok_or("missing BLIF interface")?
             .split_whitespace();
         if words.next() != Some(kind) || !words.eq(pins.keys().map(String::as_str)) {
@@ -394,7 +427,7 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
     let mut nets: HashMap<&str, Lit> = b.inputs.iter().map(|(n, &v)| (n.as_str(), v)).collect();
     // A zero slot means not yet driven. Valid literals are nonzero.
     // No interface pin uses the n<decimal> internal namespace.
-    let mut numbered = vec![0; b.op_count.min(src.len())];
+    let mut numbered = vec![0; limit];
     nets.reserve(b.outputs.len());
     // The graph is append-only. Keep the original prefix for every
     // hint and release the borrow before encoding an unmatched LUT.
@@ -403,7 +436,7 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
     let mut luts = 0;
     let mut wide = 0;
     loop {
-        let line = lines.next().ok_or("missing .end")?;
+        let line = next_line(&mut src).ok_or("missing .end")?;
         if line == ".end" {
             break;
         }
@@ -433,10 +466,7 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
             width += 1;
         }
         let pins = &fanins[..width];
-        let mut table = 0;
-        while lines.peek().is_some_and(|l| !l.starts_with('.')) {
-            table |= cover(lines.next().unwrap(), pins.len())?;
-        }
+        let table = read_cover(&mut src, width)?;
         let hint = slot.map(|i| i as Lit)
             .or_else(|| name.strip_prefix('n')?.parse::<Lit>().ok())
             .filter(|&i| {
@@ -479,7 +509,7 @@ fn check(f: &Logic, b: &Boundary, top: &str, src: &str) -> Res<bool> {
             nets.insert(name, value);
         }
     }
-    if lines.next().is_some() {
+    if next_line(&mut src).is_some() {
         return Err("trailing BLIF directives".into());
     }
     drop(ops);

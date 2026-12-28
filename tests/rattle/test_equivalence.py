@@ -390,6 +390,28 @@ def optimization_paths(tmp):
         for exe in (RUST, RATTLE):
             execute(exe, args[:-2], ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
 
+    # Mix fixed and indexed destinations, then widen a masked byte.
+    ports = "module m(input [7:0] a,input [2:0] i,output reg [7:0] y,output [15:0] z); "
+    a.write_text(ports + "always @* begin {y[3:0],y[7:4]}=a; y[i]=a[0]; end "
+                 "assign z={y[6:0],1'b0} ^ 8'h21; endmodule")
+    for mask, fault in (("0021", 0), ("0121", 1)):
+        b.write_text(ports + "always @* begin y={a[3:0],a[7:4]}; y[i]=a[0]; end "
+                     "assign z={8'b0,y[6:0],1'b0} ^ 16'h" + mask + "; endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, args[:-2], ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
+    # Backward array copy and a constant row bit write use the current
+    # integer loop value. The changing index must not be cached across steps.
+    head = "module m(input [7:0] d,output [7:0] y); "
+    a.write_text(head + "integer j; reg [7:0] x[0:3]; always @* begin "
+                 "x[0]=d; x[1]=0; x[2]=0; x[3]=0; "
+                 "for(j=1;j<4;j=j+1) begin x[j]=x[j-1]; x[j][j]=1'b1; end "
+                 "end assign y=x[3]; endmodule")
+    for mask, fault in (("0e", 0), ("0a", 1)):
+        b.write_text(head + f"assign y=d | 8'h{mask}; endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
     # Partial writes inherit the intact half. Both arms overwrite an earlier value.
     ports = "module m(input [7:0] a,b, input s,t, output reg [7:0] y); "
     a.write_text(ports + "wire [7:0] late; always @* begin y=a; if(s) begin "
@@ -426,6 +448,11 @@ def optimization_paths(tmp):
     body = b".names i_a_0 n2\n1 1\n.names i_b_0 n02\n1 1\n.names n2 n02 o_y_0\n11 1\n.end\n"
     spaced = "\n".join("\u2003" + line + "\t" for line in blif.decode().splitlines()).encode()
     for data, rc in ((blif, 0), (spaced, 0), (prefix + body, 0),
+                     (blif.replace(b"\n", b"\r\n"), 0),
+                     (blif.replace(b"\n", b"\n# row separator\n"), 0),
+                     (blif.rstrip(), 0),
+                     (prefix + body.replace(b"11 1", b"11 1\n11 1"), 0),
+                     (prefix + body.replace(b"11 1", b"11 10"), 2),
                      (prefix + body.replace(b"n02", b"n+2"), 0),
                      (prefix + body.replace(b"n02", b"n222222222222222222222222"), 0),
                      (prefix + body.replace(b"n02", b"n2"), 2),

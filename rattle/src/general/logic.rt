@@ -72,7 +72,7 @@ type Columns = Vec<Vec<Lit>>;
 #[derive(Default)]
 struct Graph {
     ops: Vec<Op>,
-    intern: HashMap<Op, Lit>,
+    intern: HashMap<u64, Lit>,
     valid: HashMap<Bit, Lit>,
     weights: HashMap<Word, Columns>,
     weight_widths: u128,
@@ -175,7 +175,16 @@ impl Logic {
         let mut d = self.data.borrow_mut();
         let lit = d.ops.len() as Lit;
         if op != Op::Input {
-            match d.intern.entry(op) {
+            // Both constructors remove equal operands and sort the rest.
+            // Store AND ascending and parity descending, preserving both
+            // full signed bit patterns without a separate tag.
+            let (hi, lo) = match op {
+                Op::And(a, b) => (a, b),
+                Op::Parity(a, b) => (b, a),
+                Op::Input => unreachable!(),
+            };
+            let key = ((hi as u32 as u64) << 32) | lo as u32 as u64;
+            match d.intern.entry(key) {
                 std::collections::hash_map::Entry::Occupied(e) => return *e.get(),
                 std::collections::hash_map::Entry::Vacant(e) => {
                     e.insert(lit);
