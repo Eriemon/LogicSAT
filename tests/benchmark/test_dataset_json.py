@@ -303,7 +303,7 @@ def inputs(group="original"):
 
 
 @lru_cache(maxsize=2)
-def _temporary(group):
+def _temporary(group, from_pipe=False):
     """Expand one test population into a private, process-lifetime directory."""
     if group not in ("original", "repairs"):
         raise ValueError(group)
@@ -323,7 +323,10 @@ def _temporary(group):
         owner = tempfile.TemporaryDirectory(prefix=prefix)
     dest = Path(owner.name)
     (dest / "files").mkdir()
-    doc = json.loads(OUTPUT.read_bytes())
+    if from_pipe:
+        doc = json.load(sys.stdin.buffer)
+    else:
+        doc = json.loads(OUTPUT.read_bytes())
     seen = set()
     written = set()
     encode = json.JSONEncoder(ensure_ascii=False).encode
@@ -354,8 +357,9 @@ def _temporary(group):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
-    elif len(sys.argv) >= 4 and sys.argv[1] == "--run":
-        env = dict(os.environ, LOGICSAT_INPUT_DIR=str(inputs(sys.argv[2])))
+    elif len(sys.argv) >= 4 and (sys.argv[1] == "--run" or sys.argv[1:3] == ["--repair-input", "repairs"]):
+        owner = _temporary(sys.argv[2], sys.argv[1] == "--repair-input")
+        env = dict(os.environ, LOGICSAT_INPUT_DIR=owner.name)
         raise SystemExit(subprocess.run(sys.argv[3:], env=env).returncode)
     else:
         raise SystemExit("> ERR: [usage] test_dataset_json.py [--run original|repairs PROGRAM ...]")

@@ -952,7 +952,7 @@ pub fn mixed_writes(lib: &mut Library, f: &Logic, order: Option<bool>) -> Res<()
                         en = fire;
                         lanes = Some(active);
                     }
-                    updates.push((en, addr, data, lanes));
+                    updates.push((en, addr, data, lanes, clock.is_some() && sample));
                 }
             }
             let mut store = vec![];
@@ -961,7 +961,7 @@ pub fn mixed_writes(lib: &mut Library, f: &Logic, order: Option<bool>) -> Res<()
                     Expr::Slice(Box::new(id(key)), Box::new(id(&index.to_string())), None)
                 };
                 let mut data = row(&prior.name);
-                for (i, (en, addr, word, lanes)) in updates.iter().enumerate() {
+                for (i, (en, addr, word, lanes, sampled)) in updates.iter().enumerate() {
                     let hit = op(
                         "&&",
                         en.clone(),
@@ -973,6 +973,18 @@ pub fn mixed_writes(lib: &mut Library, f: &Logic, order: Option<bool>) -> Res<()
                         let stage = format!("{prefix}_prior_{index}_{i}");
                         m.names.push(port("wire", stage.clone(), width));
                         m.body.push(Action::Assign(id(&stage), data, false));
+                        // Sampled mask and data are already full-width words.
+                        // Merge the independent lane enables once, then select
+                        // the row. Keep the per-lane mux for four-state inputs.
+                        if *sampled && !f.undef && !f.gold_x {
+                            let merged = op(
+                                "|",
+                                op("&", mask.clone(), word.clone()),
+                                op("&", invert(mask.clone()), id(&stage)),
+                            );
+                            data = mux(hit, merged, id(&stage));
+                            continue;
+                        }
                         let slice = |x: Expr, j: usize| {
                             Expr::Slice(Box::new(x), Box::new(id(&j.to_string())), None)
                         };

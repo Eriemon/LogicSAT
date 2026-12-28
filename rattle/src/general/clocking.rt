@@ -369,6 +369,9 @@ pub(crate) fn loads(code: &Action, values: &mut BTreeMap<String, Expr>) -> Res<(
 pub(crate) fn split_events(
     process: &Process,
 ) -> Res<(&(String, bool), Vec<(&str, &Expr, &Action)>, &Action)> {
+    if let [clock] = process.events.as_slice() {
+        return Ok((clock, Vec::new(), &process.code));
+    }
     let mut pending: Vec<_> = process.events.iter().collect();
     let mut body = &process.code;
     let mut controls = vec![];
@@ -514,28 +517,24 @@ pub fn sample_module(lib: &mut Library, top: &str, f: &Logic, formal_memory: boo
     {
         return Err("reserved sampled state name".into());
     }
+    // Compute each write set once, before any process is redirected.
     let mut count = BTreeMap::new();
-    for proc in &m.synchronous {
-        let mut dest = std::collections::BTreeSet::new();
-        crate::general::elab::writes(&proc.code, &mut dest)?;
-        for key in dest {
-            *count.entry(key).or_insert(0usize) += 1;
-        }
-    }
-    let mut ports: BTreeMap<String, Vec<Writer>> = BTreeMap::new();
-    // Independent processes have no order. Stable numbering aligns
-    // history signals across source and proc exports. A shared memory
-    // retains its original, priority-bearing write-port order.
-    if count.values().all(|&n| n == 1) {
-        m.synchronous.sort_by_cached_key(|proc| {
-            let mut names = std::collections::BTreeSet::new();
-            let _ = crate::general::elab::writes(&proc.code, &mut names);
-            (names, proc.events.clone())
-        });
-    }
-    for (index, mut process) in std::mem::take(&mut m.synchronous).into_iter().enumerate() {
+    let mut ordered = Vec::with_capacity(m.synchronous.len());
+    for process in std::mem::take(&mut m.synchronous) {
         let mut names = std::collections::BTreeSet::new();
         crate::general::elab::writes(&process.code, &mut names)?;
+        for name in &names {
+            *count.entry(name.clone()).or_insert(0usize) += 1;
+        }
+        ordered.push((names, process));
+    }
+    let mut ports: BTreeMap<String, Vec<Writer>> = BTreeMap::new();
+    // Shared writers keep their source order. Independent writers keep
+    // the previous stable order by destination set and event list.
+    if count.values().all(|&n| n == 1) {
+        ordered.sort_by(|(a, p), (b, q)| a.cmp(b).then_with(|| p.events.cmp(&q.events)));
+    }
+    for (index, (names, mut process)) in ordered.into_iter().enumerate() {
         if process.events.len() > 1 && names.is_empty() {
             // Concurrent event controls on checks form one union. Sample
             // the original enable and predicate only once, even on ties.
