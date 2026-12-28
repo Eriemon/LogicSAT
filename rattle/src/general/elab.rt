@@ -1214,14 +1214,13 @@ impl<'a, 'b> Eval<'a, 'b> {
                         let read = |k| {
                             s.vars
                                 .get(&varname(id, k))
-                                .cloned()
                                 .ok_or_else(|| format!("undriven {id}[{k}]"))
                         };
                         if let Some(k) = integer(&addr) {
                             if k > isize::MAX as u128 || (k as isize) < lo || (k as isize) > hi {
                                 return extend(f.unknowns(natural));
                             }
-                            return extend(read(k as isize)?);
+                            return extend(read(k as isize)?.clone());
                         }
                         // A wide index must not wrap. Decode the low bits in
                         // a balanced tree and check all discarded high bits.
@@ -1239,11 +1238,14 @@ impl<'a, 'b> Eval<'a, 'b> {
                         {
                             let limit = (hi as usize + 1)
                                 .min(1usize.checked_shl(addr.len() as u32).unwrap_or(usize::MAX));
+                            // Borrow source words throughout the first level.
+                            // Only a missing prefix needs an owned placeholder.
+                            use std::borrow::Cow;
                             let mut rows = (0..limit)
                                 .map(|i| if (i as isize) < lo {
-                                    Ok(f.unknowns(natural))
+                                    Ok(Cow::Owned(f.unknowns(natural)))
                                 } else {
-                                    read(i as isize)
+                                    read(i as isize).map(Cow::Borrowed)
                                 })
                                 .collect::<Res<Vec<_>>>()?;
                             // A full address space has no unused rows. In
@@ -1254,21 +1256,26 @@ impl<'a, 'b> Eval<'a, 'b> {
                                 && addr.iter().all(|b| b.known())
                             {
                                 for bit in addr {
-                                    rows = rows
-                                        .chunks_exact(2)
-                                        .map(|pair| f.mux(bit, &pair[1], &pair[0]))
-                                        .collect();
+                                    let next = rows.len() / 2;
+                                    for i in 0..next {
+                                        let word = f.mux(bit, &rows[2 * i + 1], &rows[2 * i]);
+                                        rows[i] = Cow::Owned(word);
+                                    }
+                                    rows.truncate(next);
                                 }
-                                return extend(rows.pop().unwrap());
+                                return extend(rows.pop().unwrap().into_owned());
                             }
                             let pad = f.unknowns(natural);
                             let mut used = 0;
                             while rows.len() > 1 {
                                 let sel = Bit::bool(addr[used].one);
-                                rows = rows
-                                    .chunks(2)
-                                    .map(|pair| f.mux(sel, pair.get(1).unwrap_or(&pad), &pair[0]))
-                                    .collect();
+                                let next = rows.len().div_ceil(2);
+                                for i in 0..next {
+                                    let high = rows.get(2 * i + 1).map_or(&pad, |row| row.as_ref());
+                                    let word = f.mux(sel, high, &rows[2 * i]);
+                                    rows[i] = Cow::Owned(word);
+                                }
+                                rows.truncate(next);
                                 used += 1;
                             }
                             let valid = f.all(
@@ -1286,7 +1293,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                                     || (i as usize) < (1usize << addr.len()))
                             {
                                 let eq = index_match(f, &addr, i as u128);
-                                acc = f.mux(eq, &read(i)?, &acc);
+                                acc = f.mux(eq, read(i)?, &acc);
                             }
                         }
                         return extend(acc);
@@ -1867,8 +1874,13 @@ impl<'a, 'b> Eval<'a, 'b> {
                         continue;
                     }
                     let map = if later { &mut s.pending } else { &mut s.vars };
-                    let data = map.get_mut(&varname(id, row)).ok_or("undriven array row")?;
-                    if fixed_row.is_some_and(|k| k != row as u128) { continue; }
+                    let key = varname(id, row);
+                    if fixed_row.is_some_and(|k| k != row as u128) {
+                        // Validate the row without copying it into this branch.
+                        map.get(&key).ok_or("undriven array row")?;
+                        continue;
+                    }
+                    let data = map.get_mut(&key).ok_or("undriven array row")?;
                     let hit = if fixed_row.is_some() { ONE } else { index_match(f, &address, row as u128) };
                     for &(dst, value, enabled) in &lanes {
                         let mask = f.mux_bit(hit, enabled, ZERO);

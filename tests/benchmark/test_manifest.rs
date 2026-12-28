@@ -47,6 +47,89 @@ fn memory_file() -> Option<File> {
     (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
 }
 
+// Compare completed task time to child CPU time in the same POSIX
+// clock units. Under contention favor fewer handoffs for the rest of
+// this batch. No process state is carried to a subsequent invocation.
+#[cfg(target_os = "linux")]
+mod pressure {
+    use std::ffi::c_long;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    static WORK: AtomicU64 = AtomicU64::new(0);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+
+    pub fn busy() -> bool {
+        BUSY.load(Relaxed)
+    }
+
+    fn sample() -> Option<(u64, u64)> {
+        unsafe extern "C" {
+            fn times(buf: *mut c_long) -> c_long;
+        }
+        // SAFETY: Linux struct tms consists of four consecutive clock_t
+        // fields (signed longs). The last two count reaped children.
+        let mut cpu = [0; 4];
+        let now = unsafe { times(cpu.as_mut_ptr()) };
+        if now < 0 || cpu[2] < 0 || cpu[3] < 0 { return None; }
+        Some((now as u64, cpu[2] as u64 + cpu[3] as u64))
+    }
+
+    pub fn start() -> Option<u64> {
+        if busy() { return None; }
+        Some(sample()?.0)
+    }
+
+    pub fn finish(start: Option<u64>) {
+        let Some(begin) = start else { return };
+        let Some((now, cpu)) = sample() else { return };
+        let elapsed = now.saturating_sub(begin);
+        let work = WORK.fetch_add(elapsed, Relaxed) + elapsed;
+        // Ignore the first few clock ticks and require a substantial
+        // waiting fraction. In-flight siblings can only inflate cpu.
+        if work >= 32 && cpu * 3 < work * 2 {
+            BUSY.store(true, Relaxed);
+        }
+    }
+}
+
+// Reuse only the worker's private descriptors. Truncation discards the
+// previous child's output before every launch, including after an error.
+#[cfg(target_os = "linux")]
+fn capture(cmd: &mut Command, verify: bool) -> std::io::Result<std::process::Output> {
+    if !pressure::busy() { return cmd.output(); }
+    thread_local! {
+        static STREAMS: std::cell::RefCell<Option<(File, File)>> =
+            std::cell::RefCell::new(memory_file().zip(memory_file()));
+    }
+    STREAMS.with(|streams| {
+        let mut streams = streams.borrow_mut();
+        let Some((out, err)) = streams.as_mut() else { return cmd.output(); };
+        err.set_len(0)?;
+        err.rewind()?;
+        cmd.stderr(err.try_clone()?);
+        if verify {
+            out.set_len(0)?;
+            out.rewind()?;
+            cmd.stdout(out.try_clone()?);
+        }
+        let status = cmd.status()?;
+        let mut stderr = Vec::new();
+        let mut stdout = Vec::new();
+        err.rewind()?;
+        err.read_to_end(&mut stderr)?;
+        if verify {
+            out.rewind()?;
+            out.read_to_end(&mut stdout)?;
+        }
+        Ok(std::process::Output { status, stdout, stderr })
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn capture(cmd: &mut Command, _: bool) -> std::io::Result<std::process::Output> {
+    cmd.output()
+}
+
 // Compare a materialized BLIF stream twice in fresh processes. In the
 // second copy invert the driver of one actual observable output.
 fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -> Result<Value> {
@@ -57,7 +140,8 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
     #[cfg(not(target_os = "linux"))]
     let mut file: Option<File> = None;
     let build = if let Some(file) = &mut file {
-        let mut output = exporter.stdout(file.try_clone()?).output()?;
+        exporter.stdin(Stdio::null()).stdout(file.try_clone()?);
+        let mut output = capture(&mut exporter, false)?;
         file.rewind()?;
         file.read_to_end(&mut output.stdout)?;
         output
@@ -96,7 +180,8 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
                 }
             }
             file.rewind()?;
-            return Ok(cmd.stdin(file.try_clone()?).output()?);
+            cmd.stdin(file.try_clone()?);
+            return Ok(capture(&mut cmd, true)?);
         }
         // Avoid the repeated hand-offs of a small pipe for large networks.
         // Close both parent descriptors before waiting, even on a short write.
@@ -336,6 +421,8 @@ fn source_record(exe: &Path, row: &Value) -> Value {
     if let Some(support) = row["support"].as_array() {
         args.extend(support.iter().map(|p| p.as_str().unwrap()));
     }
+    #[cfg(target_os = "linux")]
+    let tick = pressure::start();
     let mut out = match mapped(exe, &args, id, "", start) {
         Ok(mut v) => {
             v.as_object_mut().unwrap().remove("matches");
@@ -352,6 +439,8 @@ fn source_record(exe: &Path, row: &Value) -> Value {
             json!({"id":id,"verified":false,"observed":"unresolved","diagnostic":e.to_string(),"elapsed_us":start.elapsed().as_micros()})
         }
     };
+    #[cfg(target_os = "linux")]
+    pressure::finish(tick);
     out["file"] = json!(file);
     if args.len() > 3 {
         out["support"] = json!(&args[3..]);

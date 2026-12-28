@@ -23,9 +23,9 @@ def siblings():
     return list(zip(*topology.values()))
 
 
-def pressure():
+def pressure(kind):
     try:
-        line = Path("/proc/pressure/cpu").read_text().splitlines()[0]
+        line = Path("/proc/pressure", kind).read_text().splitlines()[0]
         return int(line.split("total=")[1])
     except (OSError, IndexError, ValueError):
         return None
@@ -35,14 +35,17 @@ def run(group, variant, programs, cpus, iteration, folder):
     os.sched_setaffinity(0, cpus)
     path = folder / f"{iteration}-{variant}-{group}.jsonl"
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
-    start_pressure = pressure()
+    fields = {"psi_us": "cpu", "io_psi_us": "io", "memory_psi_us": "memory"}
+    initial = {k: pressure(kind) for k, kind in fields.items()}
     start = time.monotonic_ns()
     rows, metrics = batches.batch(group, *programs, len(cpus), path)
-    end_pressure = pressure()
+    final = {k: pressure(kind) for k, kind in fields.items()}
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
-    psi = None if None in (start_pressure, end_pressure) else end_pressure - start_pressure
+    psi = {k: None if None in (initial[k], final[k]) else final[k] - initial[k] for k in fields}
     record = dict(group=group, variant=variant, iteration=iteration, cpus=cpus,
-                  start_ns=start, psi_us=psi, nv=after.ru_nvcsw - before.ru_nvcsw,
+                  start_ns=start, minor=after.ru_minflt - before.ru_minflt,
+                  major=after.ru_majflt - before.ru_majflt, **psi,
+                  nv=after.ru_nvcsw - before.ru_nvcsw,
                   ni=after.ru_nivcsw - before.ru_nivcsw, **metrics)
     return record, list(map(batches.signature, rows))
 

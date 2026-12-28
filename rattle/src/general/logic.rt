@@ -72,7 +72,9 @@ type Columns = Vec<Vec<Lit>>;
 #[derive(Default)]
 struct Graph {
     ops: Vec<Op>,
-    intern: HashMap<u64, Lit>,
+    small: HashMap<u64, Lit>,
+    intern: Vec<u32>,
+    gates: usize,
     valid: HashMap<Bit, Lit>,
     weights: HashMap<Word, Columns>,
     weight_widths: u128,
@@ -82,6 +84,63 @@ struct Graph {
     // Exact equations for compressor outputs, in construction order.
     adders: Vec<(Lit, Lit, [Lit; 3])>,
     counters: HashMap<Lit, Vec<(Lit, Vec<Lit>)>>,
+}
+
+// Gates are immutable. A slot needs only a graph index and a quick
+// rejection tag. Always check the full operation after a tag match.
+impl Graph {
+    const ID: u32 = (1 << 22) - 1;
+
+    #[inline]
+    fn key(op: Op) -> u64 {
+        let (hi, lo) = match op {
+            Op::And(a, b) => (a, b),
+            Op::Parity(a, b) => (b, a),
+            Op::Input => unreachable!(),
+        };
+        ((hi as u32 as u64) << 32) | lo as u32 as u64
+    }
+
+    #[inline]
+    fn route(op: Op) -> u32 {
+        (Self::key(op).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32
+    }
+
+    fn grow(&mut self) {
+        let size = (self.intern.len() * 2).max(1 << 18);
+        let mut next = vec![0u32; size];
+        for (id, &op) in self.ops.iter().enumerate() {
+            if op == Op::Input { continue; }
+            let hash = Self::route(op);
+            let mut pos = hash as usize & (size - 1);
+            while next[pos] != 0 { pos = (pos + 1) & (size - 1); }
+            next[pos] = (hash & !Self::ID) | id as u32;
+        }
+        self.intern = next;
+    }
+
+    fn intern_gate(&mut self, op: Op, lit: Lit) -> Lit {
+        let hash = Self::route(op);
+        let tag = hash & !Self::ID;
+        loop {
+            let mask = self.intern.len() - 1;
+            let mut i = hash as usize & mask;
+            while self.intern[i] != 0 {
+                let entry = self.intern[i];
+                if entry & !Self::ID == tag {
+                    let id = entry & Self::ID;
+                    if self.ops[id as usize] == op { return id as Lit; }
+                }
+                i = (i + 1) & mask;
+            }
+            if self.gates * 3 < self.intern.len() * 2 {
+                self.intern[i] = tag | lit as u32;
+                self.gates += 1;
+                return lit;
+            }
+            self.grow();
+        }
+    }
 }
 
 pub struct Logic {
@@ -175,20 +234,21 @@ impl Logic {
         let mut d = self.data.borrow_mut();
         let lit = d.ops.len() as Lit;
         if op != Op::Input {
-            // Both constructors remove equal operands and sort the rest.
-            // Store AND ascending and parity descending, preserving both
-            // full signed bit patterns without a separate tag.
-            let (hi, lo) = match op {
-                Op::And(a, b) => (a, b),
-                Op::Parity(a, b) => (b, a),
-                Op::Input => unreachable!(),
-            };
-            let key = ((hi as u32 as u64) << 32) | lo as u32 as u64;
-            match d.intern.entry(key) {
-                std::collections::hash_map::Entry::Occupied(e) => return *e.get(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(lit);
+            // Small graphs use full keys. On the next growth, switch
+            // once to compact slots and rebuild from the immutable ops.
+            if d.gates < 114_688 {
+                match d.small.entry(Graph::key(op)) {
+                    std::collections::hash_map::Entry::Occupied(e) => return *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => { e.insert(lit); }
                 }
+                d.gates += 1;
+            } else {
+                if d.intern.is_empty() {
+                    d.small = HashMap::new();
+                    d.grow();
+                }
+                let id = d.intern_gate(op, lit);
+                if id != lit { return id; }
             }
         }
         assert!(lit < 4_000_000, "logic node budget");
@@ -200,7 +260,14 @@ impl Logic {
         self.push(Op::Input)
     }
     pub fn inputs(&self, n: usize) -> Word {
-        (0..n).map(|_| Bit::bool(self.push(Op::Input))).collect()
+        // Primary inputs never enter the gate index. Allocate their
+        // consecutive literal numbers without borrowing the graph per bit.
+        let mut graph = self.data.borrow_mut();
+        let start = graph.ops.len();
+        assert!(n <= 4_000_000 - start, "logic node budget");
+        let end = start + n;
+        graph.ops.resize(end, Op::Input);
+        (start..end).map(|id| Bit::bool(id as Lit)).collect()
     }
     pub fn and(&self, a: Lit, b: Lit) -> Lit {
         if a == F || b == F || a == -b {
@@ -235,7 +302,8 @@ impl Logic {
             // Generic two-input AND/inverter lowering for a synthesized side.
             return self.and(self.or(a, b), -self.and(a, b));
         }
-        self.push(Op::Parity(x.min(y), x.max(y))) * a.signum() * b.signum()
+        let parity = self.push(Op::Parity(x.min(y), x.max(y)));
+        if a == 0 || b == 0 { 0 } else if (a ^ b) < 0 { -parity } else { parity }
     }
     pub fn any(&self, ls: impl IntoIterator<Item = Lit>) -> Lit {
         ls.into_iter().fold(F, |a, b| self.or(a, b))
@@ -1193,7 +1261,7 @@ impl Logic {
     }
     pub(crate) fn input_count(&self) -> usize {
         let data = self.data.borrow();
-        data.ops.len() - data.intern.len() - 2
+        data.ops.len() - data.gates - 2
     }
     pub fn node(&self, id: Lit) -> Op {
         self.data.borrow().ops[id as usize]
