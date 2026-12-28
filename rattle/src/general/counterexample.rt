@@ -40,6 +40,43 @@ pub(crate) fn shortest(
         let mut high = end;
         let mut witness = None;
         while lower < high {
+            // A negative AND is an exact disjunction of two signed literals.
+            // Probe individual outputs before the combined prefix.
+            if lower < p.skip + 8 && !f.undef && f.operations().len() > 512
+                && frames[lower].failures.len() <= 32
+            {
+                let mut pending: Vec<_> = frames[lower].failures.iter().map(|x| x.1).collect();
+                let mut complete = true;
+                let mut probes = 0;
+                while let Some(lit) = pending.pop() {
+                    if lit == F { continue; }
+                    if lit < F && pending.len() < 32 {
+                        if let Op::And(a, b) = f.node(-lit) {
+                            pending.extend([-a, -b]);
+                            continue;
+                        }
+                    }
+                    if probes >= 32 || !session.contains(lit) {
+                        complete = false;
+                        break;
+                    }
+                    probes += 1;
+                    match session.ask_before(&[lit], p.deadline)? {
+                        Answer::Open => return Ok(Answer::Open),
+                        Answer::Unsat => (),
+                        Answer::Sat(local) => {
+                            let mut m = session.expand(&local);
+                            f.replay(&mut m, goals)?;
+                            if first(frames, &m)? != lower { return Err("incorrect first output".into()); }
+                            return Ok(Answer::Sat(m));
+                        }
+                    }
+                }
+                if complete {
+                    lower += 1;
+                    continue;
+                }
+            }
             let probe = if witness.is_some() {
                 lower + (high - lower) / 2
             } else if lower < p.skip + 8 {

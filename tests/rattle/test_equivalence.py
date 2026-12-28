@@ -379,6 +379,17 @@ def optimization_paths(tmp):
         for exe in (RUST, RATTLE):
             execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
 
+    # Check the one-destination branch and a different else destination.
+    ports = "module m(input [7:0] a,b,input s,t,output reg [7:0] y,z); "
+    a.write_text(ports + "always @* begin y=a; z=b; if(s) y[3:0]=b[3:0]; else y[7:4]=b[7:4]; "
+                 "if(t) y[1]=a[0]; else z[2]=a[3]; end endmodule")
+    for fault in (0, 1):
+        bit = "a[4]" if fault else "a[3]"
+        b.write_text(ports + "always @* begin y=s ? {a[7:4],b[3:0]} : {b[7:4],a[3:0]}; "
+                     f"y[1]=t?a[0]:y[1]; z=b; z[2]=t?b[2]:{bit}; end endmodule")
+        for exe in (RUST, RATTLE):
+            execute(exe, args[:-2], ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
     # Partial writes inherit the intact half. Both arms overwrite an earlier value.
     ports = "module m(input [7:0] a,b, input s,t, output reg [7:0] y); "
     a.write_text(ports + "wire [7:0] late; always @* begin y=a; if(s) begin "
@@ -422,6 +433,18 @@ def optimization_paths(tmp):
                      (prefix + body.replace(b"11 1", b"z0 1"), 2)):
         r = subprocess.run([RATTLE, "equiv-blif", "m", a], input=data, capture_output=True, timeout=15)
         require(r.returncode == rc, (rc, r))
+
+    # Check all sixteen positions of a four-input LUT, including bit order.
+    net = (b".model m\n.inputs i_a_0 i_b_0 i_c_0 i_d_0\n.outputs o_y_0\n"
+           b".names i_a_0 i_b_0 i_c_0 i_d_0 o_y_0\n")
+    for index in range(16):
+        a.write_text("module m(input a,b,c,d,output y); "
+                     f"assign y=({{d,c,b,a}}==4'd{index}); endmodule")
+        for flip in (0, 1):
+            bits = f"{index ^ flip:04b}"[::-1].encode()
+            r = subprocess.run([RATTLE, "equiv-blif", "m", a], input=net + bits + b" 1\n.end\n",
+                               capture_output=True, timeout=15)
+            require(r.returncode == flip, (index, flip, r))
 
 
 def interchange(tmp):

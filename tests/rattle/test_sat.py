@@ -60,6 +60,16 @@ def small(tmp):
     for bad in ("", "p cnf 1 1\n2 0", "p cnf 1 1\n1", "p cnf 0 0\n0", "p cnf 1 1\n-2147483648 0"):
         path.write_text(bad)
         invoke(RATTLE, "sat", path, code=2)
+    # Short signed tokens and longer padded forms must have the same
+    # DIMACS meaning, including zero terminators and cross-line rows.
+    for positive, negative, end in [("+1", "-2", "-0"), ("0000001", "-0000002", "+0"),
+                                    ("000000001", "-00000002", "00000000")]:
+        path.write_text(f"p cnf 2 3\n{positive} {end} {negative}\nc continuation\n0\n-1 2 0\n")
+        proof = invoke(RATTLE, "sat", path)
+        verify(RUST, path, proof)
+    for token in ("+", "-", "++1", "--1", "-+1", "+-1", "1x", "9999999", "2147483648"):
+        path.write_text(f"p cnf 1 1\n{token} 0\n")
+        invoke(RATTLE, "sat", path, code=2)
     path.write_text("p cnf 1 1\n1 0\n")
     for bad in (b"0\n", b"-1 0\n0\n", b"2 0\n0\n", b"1 0\n", b""):
         invoke(RATTLE, "drup", path, bad, 2)

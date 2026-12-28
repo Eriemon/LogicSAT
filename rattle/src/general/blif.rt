@@ -6,6 +6,7 @@ use crate::general::logic::{Logic, Op, Word, F, T};
 use crate::general::rtl::{self, Res};
 use crate::general::sat::Lit;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -19,15 +20,20 @@ struct Boundary {
 }
 
 fn pin(map: &mut Pins, kind: &str, key: &str, word: &Word) -> Res<()> {
+    let invalid = key.contains(['#', '\\']) || key.contains(char::is_whitespace);
     for (i, bit) in word.iter().enumerate() {
         if !bit.known() || bit.one == 0 {
             return Err(format!("not a binary boundary: {key}"));
         }
-        let name = format!("{kind}_{key}_{i}");
-        if name.contains(['#', '\\'])
-            || name.contains(char::is_whitespace)
-            || map.insert(name, bit.one).is_some()
-        {
+        // The kind is internal and the index is decimal. Only the source
+        // key can contain an illegal separator.
+        let mut name = String::with_capacity(kind.len() + key.len() + 6);
+        name.push_str(kind);
+        name.push('_');
+        name.push_str(key);
+        name.push('_');
+        write!(&mut name, "{i}").unwrap();
+        if invalid || map.insert(name, bit.one).is_some() {
             return Err("ambiguous BLIF pin".into());
         }
     }
@@ -81,7 +87,7 @@ fn boundary(f: &Logic, d: &Design) -> Res<Boundary> {
         }
     }
     if d.edge.is_some() {
-        for (i, reaction) in d.boundary_reactions(f, &input, &state, pre)?.iter().enumerate() {
+        for (i, reaction) in d.boundary_reactions(f, &input, &state, pre.map(|s| (s, &fr)))?.iter().enumerate() {
             for (n, w) in reaction {
                 observe(&format!("e{i}"), n, w)?;
             }

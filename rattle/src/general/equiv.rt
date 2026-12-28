@@ -807,8 +807,8 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
             .into_iter()
             .map(|(_, v)| v)
             .collect::<Vec<_>>();
-        let left = a.boundary_reactions(f, &vars, &state, pre_left)?;
-        let right = g.boundary_reactions(f, &vars2, &state, pre_right)?;
+        let left = a.boundary_reactions(f, &vars, &state, pre_left.map(|s| (s, &l)))?;
+        let right = g.boundary_reactions(f, &vars2, &state, pre_right.map(|s| (s, &r)))?;
         if left.len() != right.len() {
             return Err("different event structure".into());
         }

@@ -475,6 +475,29 @@ pub fn prove(
                     return Ok(Some(false));
                 }
             }
+            // An open D relation need not be observable. Before enumerating
+            // successor pairs, try one initialized write and one fresh read.
+            // A hit only requests the ordinary bounded check in equiv::run.
+            if !a.outputs.contains_key(id) && p.reset.is_none() && p.skip == 0
+                && !p.ignore_zero && p.defined.is_empty() && p.eqy_depth.is_some_and(|k| k > 0)
+            {
+                let mut left = start.clone();
+                let mut right = other.clone();
+                for t in 1..=2 {
+                    f.initial_step.set(Some(if t == 1 { ONE } else { ZERO }));
+                    let pins = sample(f, p, a)?;
+                    let x = a.frame(f, &pins, &left)?;
+                    let y = b.frame(f, &translate(p, &pins), &right)?;
+                    if !x.domain.is_empty() || !y.domain.is_empty() { break; }
+                    for (_, bad) in crate::general::equiv::out(f, p, a, &x, Some(&y))? {
+                        if bad != F && f.path_witness(&[bad]) {
+                            return Ok(Some(false));
+                        }
+                    }
+                    left = x.next;
+                    right = y.next;
+                }
+            }
         }
         return Ok(None);
     }

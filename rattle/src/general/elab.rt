@@ -409,7 +409,7 @@ pub struct Design<'a> {
 
 // A snapshot belongs to exactly one boundary and is consumed by its
 // reaction pass. Never keep it on Design or share it across queries.
-pub(crate) struct PreEvent(State, bool);
+pub(crate) struct PreEvent(State, bool, usize);
 
 pub struct Frame {
     pub signals: Signals,
@@ -2966,7 +2966,7 @@ impl<'a> Design<'a> {
         // variables. Keep the original path for those and for X semantics.
         let reuse = self.edge.is_some() && !f.undef && !f.inspect && f.operands.is_none()
             && f.input_count() == count && f.domains.borrow().is_empty();
-        let pre = reuse.then(|| PreEvent(s.clone(), f.gate.get()));
+        let pre = reuse.then(|| PreEvent(s.clone(), f.gate.get(), count));
         Ok((self.finish_frame(f, state, s, false)?, pre))
     }
 
@@ -3025,11 +3025,21 @@ impl<'a> Design<'a> {
     }
 
     pub(crate) fn boundary_reactions(
-        &self, f: &Logic, input: &Signals, state: &Signals, pre: Option<PreEvent>,
+        &self, f: &Logic, input: &Signals, state: &Signals, pre: Option<(PreEvent, &Frame)>,
     ) -> Res<Vec<Signals>> {
         let _span = crate::general::profile::start(crate::general::profile::Stage::Frame);
-        let s = if let Some(PreEvent(s, gate)) = pre {
+        let mut completed = None;
+        let s = if let Some((PreEvent(s, gate, count), frame)) = pre {
             f.gate.set(gate);
+            // With exactly one process its reaction is the frame update.
+            // Fresh variables or extra semantics require a separate replay.
+            if self.module.synchronous.len() == 1 && !self.separate_events
+                && !self.sample_properties && !f.gold_x && count == f.input_count()
+                && frame.checks.is_empty() && frame.assumes.is_empty()
+                && frame.writes.is_empty() && frame.domain.is_empty()
+            {
+                completed = Some(&frame.next);
+            }
             s
         } else {
             self.combinational(f, input, state)?
@@ -3041,7 +3051,6 @@ impl<'a> Design<'a> {
         };
         let mut result = vec![];
         for process in &self.module.synchronous {
-            let mut one = s.fork(true, None);
             let mut fields = Signals::new();
             for (i, (name, edge)) in process.events.iter().enumerate() {
                 if name == "$global_clock" && !s.widths.contains_key(name) {
@@ -3054,16 +3063,23 @@ impl<'a> Design<'a> {
                 }
                 fields.insert(format!("event:{i}:{edge}"), control.clone());
             }
-            ctx.execute(&process.code, &mut one, true)?;
-            if !one.assertions.is_empty() || !one.assumptions.is_empty() {
-                return Err("event properties".into());
-            }
-            for (name, next) in one.pending.local.iter() {
+            let mut one;
+            let (updates, writes) = if let Some(next) = completed {
+                (next, Vec::new())
+            } else {
+                one = s.fork(true, None);
+                ctx.execute(&process.code, &mut one, true)?;
+                if !one.assertions.is_empty() || !one.assumptions.is_empty() {
+                    return Err("event properties".into());
+                }
+                (&*one.pending.local, one.writes)
+            };
+            for (name, next) in updates {
                 if &state[name] != next {
                     fields.insert(format!("next:{name}"), next.clone());
                 }
             }
-            for (i, (name, addr, data, en)) in one.writes.into_iter().enumerate() {
+            for (i, (name, addr, data, en)) in writes.into_iter().enumerate() {
                 let key = format!("write:{name}:{i}");
                 fields.insert(format!("{key}:enable"), vec![Bit::bool(en)]);
                 fields.insert(

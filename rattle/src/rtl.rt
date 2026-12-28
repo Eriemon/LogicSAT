@@ -946,8 +946,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         Ok(())
     }
 
-    fn merge(&mut self, yes: &[Signal<'a>], s: u32) {
-        for (a, b) in yes.iter().zip(&mut self.vars) {
+    fn merge(&mut self, yes: &[Signal<'a>], first: usize, s: u32) {
+        for (a, b) in yes.iter().zip(&mut self.vars[first..]) {
             if a.driver != self.driver && b.driver != self.driver { continue; }
             b.driver = self.driver;
             b.nba |= a.nba;
@@ -979,15 +979,28 @@ impl<'a, 'b> Parser<'a, 'b> {
             let cond = self.expression(0)?;
             self.eat(")")?;
             let s = self.g.any(&cond);
-            let before = self.vars.clone();
+            // A simple assignment can modify only its destination. Share
+            // the remaining words if the other arm is absent or assigns it too.
+            let target = self.peek();
+            let one = if matches!(self.t.get(self.i+1).copied(), Some("=" | "<=" | "[")) && id(target) {
+                let end = self.t[self.i..].iter().position(|&t| t == ";").map(|n| self.i + n + 1);
+                end.filter(|&i| self.t.get(i) != Some(&"else")
+                    || self.t.get(i+1) == Some(&target)).and_then(|_| self.find(target).ok())
+            } else { None };
+            let (first, end) = one.map_or((0, self.vars.len()), |k| (k, k+1));
+            let mut yes = self.vars[first..end].to_vec();
             let parent = self.guard;
             self.guard = self.g.and(parent, s);
             self.stmt()?;
-            let yes = std::mem::replace(&mut self.vars, before);
+            if let Some(k) = one {
+                std::mem::swap(&mut self.vars[k], &mut yes[0]);
+            } else {
+                std::mem::swap(&mut self.vars, &mut yes);
+            }
             self.guard = self.g.and(parent, s ^ 1);
             if self.take("else") { self.stmt()?; }
             self.guard = parent;
-            self.merge(&yes, s);
+            self.merge(&yes, first, s);
         } else if self.take("case") {
             self.eat("(")?;
             let x = self.expression(0)?;
@@ -1032,7 +1045,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.eat("endcase")?;
             self.guard = parent;
-            for (s, yes) in cases { self.merge(&yes, s); }
+            for (s, yes) in cases { self.merge(&yes, 0, s); }
         } else if self.take("for") {
             let scope = self.vars.len();
             let (k, _, end) = self.loop_header("integer")?;
