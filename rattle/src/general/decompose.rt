@@ -145,6 +145,19 @@ pub(crate) fn identity(f: &Logic, op: &str, a: &[Bit], b: &[Bit], y: &[Bit]) -> 
 }
 
 pub(crate) fn query(f: &Logic, goals: &[Lit], stop: Instant) -> Res<Answer> {
+    // An input or true constant has no defining clauses. The unique
+    // required bit and zero-filled free inputs match projection expansion.
+    if let [lit] = goals {
+        if *lit != F && matches!(f.node(lit.abs()), Op::Input) {
+            if Instant::now() >= stop {
+                return Ok(Answer::Open);
+            }
+            let mut model = vec![false; f.operations().len()];
+            model[lit.unsigned_abs() as usize] = *lit > 0;
+            f.replay(&mut model, goals)?;
+            return Ok(Answer::Sat(model));
+        }
+    }
     let mut session =
         crate::general::sat::Projection::circuit(&f.operations(), goals, &[], &[], false).session();
     match session.ask(&[], stop)? {
@@ -264,6 +277,9 @@ impl Groups {
         pins: &BTreeMap<String, Lit>,
         deadline: Instant,
     ) -> Res<Answer> {
+        if self.pending.len() < 8 {
+            return self.solve(f, deadline);
+        }
         let mut buses: BTreeMap<&str, Vec<Lit>> = BTreeMap::new();
         for (k, &x) in pins {
             if let Some((word, _)) = k.rsplit_once('_') {
@@ -283,7 +299,7 @@ impl Groups {
             .unwrap_or_default();
         // A memory read can depend on several small independent address buses.
         // Restrict all bits of these ports together, never a subset of values.
-        if self.pending.len() >= 8 && f.operations().len() > 8192 && control.is_empty() {
+        if f.operations().len() > 8192 && control.is_empty() {
             let primary: Vec<_> = buses
                 .iter()
                 .filter(|(k, b)| k.starts_with("i_") && (2..=4).contains(&b.len()))
@@ -294,7 +310,7 @@ impl Groups {
                 control.extend(primary);
             }
         }
-        if control.is_empty() || self.pending.len() < 8 {
+        if control.is_empty() {
             return self.solve(f, deadline);
         }
         self.split_on(f, &control, deadline)

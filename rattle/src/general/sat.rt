@@ -1105,8 +1105,65 @@ pub fn checked(n: usize, db: &[Clause], deadline: Option<Instant>) -> Result<Ver
     solve_checked(n, db, deadline)
 }
 
+// A short frame constraint often consists of units followed by the
+// implications of an asserted AND tree. Keep only forced assignments.
+// Missing a propagation or seeing a conflict delegates to checked search.
+fn forced_model(n: usize, db: &[Clause]) -> Option<Vec<bool>> {
+    let mut fixed = [0; 257];
+    for row in db {
+        let mut unit = 0;
+        for &lit in row {
+            let value = fixed[lit.unsigned_abs() as usize];
+            if value == lit {
+                unit = 0;
+                break;
+            }
+            if value == 0 {
+                if unit != 0 {
+                    unit = 0;
+                    break;
+                }
+                unit = lit;
+            }
+        }
+        if unit != 0 {
+            fixed[unit.unsigned_abs() as usize] = unit;
+        }
+    }
+    // A partial valuation could change the model printed by the normal
+    // search. Require all referenced variables and replay every clause.
+    let model: Vec<_> = fixed[..=n].iter().map(|&lit| lit > 0).collect();
+    for row in db {
+        let mut satisfied = false;
+        for &lit in row {
+            if fixed[lit.unsigned_abs() as usize] == 0 {
+                return None;
+            }
+            satisfied |= holds(&model, lit);
+        }
+        if !satisfied { return None; }
+    }
+    Some(model)
+}
+
 fn solve_checked(n: usize, db: &[Clause], deadline: Option<Instant>) -> Result<Verdict, String> {
-    let result = solve(n, db, deadline);
+    if n <= 256 && db.len() <= 128 && db.first().is_some_and(|row| row.len() == 1) {
+        if let Some(model) = forced_model(n, db) {
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Ok(Verdict::Open);
+            }
+            return Ok(Verdict::Model(model));
+        }
+    }
+    // Constant miters have opposite unit goals. Replay the same empty
+    // clause certificate without setting up a search that cannot branch.
+    let result = if db.first().is_some_and(|r| r.as_slice() == [1])
+        && db.iter().take_while(|r| r.len() == 1).any(|r| r[0] == -1)
+    {
+        Verdict::Refuted(vec![vec![]])
+    } else {
+        solve(n, db, deadline)
+    };
     if let Verdict::Refuted(p) = &result {
         if !check(n, db, p) {
             return Err("internal proof did not replay".into());

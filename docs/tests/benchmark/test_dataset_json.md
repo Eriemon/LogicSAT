@@ -32,4 +32,6 @@ original 包含 1842 条原件，repairs 包含 149 条修复记录。两组按�
 
 ## 管道输入的临时展开
 
-`_temporary` 的 from_pipe 默认为假。Python 的 inputs 接口和直接调用 --run 时逐次从原 JSON 建立临时目录。Rust 测试驱动的内部调用形式为 `--repair-input repairs PROGRAM ...`，只在修复版模式下从标准输入读取由 [inputs.rs](inputs.md) 提供的 JSON。反序列化之后两条路径共用同一套编号、引用、内容摘要和独占写入检查。原件的关联摘要仍根据实际源码计算。父进程持有临时目录直到被测驱动退出，跨进程不缓存源码或上次测试结果。
+`_temporary` 默认模式 --run 从内联 JSON 解析所选组。原件直接配空的关联源码，修复记录按 original_id 取回原件源码。历史驱动仍可用 --repair-input 传入单个 JSON 对象。本轮驱动通过 --repair-pairs 逐行发送完整修复记录和原件源码的二元数组，仅在 repairs 组启用。二者均由 [inputs.rs](inputs.md) 启动。新模式逐行解码，不在内存再建完整的原件表。
+
+三种来源统一接入同一个循环，按原有 unpack 规则还原主文件和依赖，计算原件源码摘要并写入 origin.source。记录重复、数量不齐或 JSON 解析失败时不启动被测程序。仅在本次调用的私有临时目录去重。源文件、清单和测试结果不在批次间复用。

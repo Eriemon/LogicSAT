@@ -265,6 +265,25 @@ fn input_size(row: &Value) -> Result<u64> {
     Ok(bytes)
 }
 
+// A short loop or a product of indexed words can expand to many LUTs.
+// Use bounded source hints only for scheduling, never for acceptance.
+fn source_weight(path: &str, bytes: u64) -> u64 {
+    let Ok(text) = std::fs::read_to_string(path) else { return bytes };
+    let mut loops = 0u64;
+    let mut product = false;
+    for line in text.lines() {
+        let code = line.split_once("//").map_or(line, |(s, _)| s);
+        if code.trim_start().strip_prefix("for").is_some_and(|s| s.trim_start().starts_with('(')) {
+            loops += 1;
+        }
+        if code.split_once('*').is_some_and(|(lhs, _)| lhs.trim_end().ends_with(']')) {
+            product = true;
+        }
+    }
+    let factor = 1 + loops.min(8) + if product { 8 } else { 0 };
+    bytes.saturating_mul(factor)
+}
+
 // No reference labels exist for these sources. Keep map consistency and
 // inversion sensitivity independent of the labeled score.
 fn source_record(exe: &Path, row: &Value) -> Value {
@@ -365,6 +384,10 @@ fn run() -> Result<bool> {
     if !(1..=64).contains(&jobs) {
         return Err("jobs outside 1..64".into());
     }
+    // For the full original population the extra scan costs more than
+    // it saves. Limit it to the separately materialized repair batch.
+    let rank_repairs = sources && jobs > 1
+        && std::env::var("LOGICSAT_GROUP").as_deref() == Ok("repairs");
     let mut selected = vec![];
     let mut work = vec![];
     let mut counts = [0usize; 3];
@@ -395,6 +418,9 @@ fn run() -> Result<bool> {
             counts[2] += 1;
             if !sources {
                 continue;
+            }
+            if rank_repairs {
+                bytes = source_weight(primary, bytes);
             }
         } else if sources {
             continue;

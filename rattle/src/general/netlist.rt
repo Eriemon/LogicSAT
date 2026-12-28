@@ -1783,7 +1783,7 @@ pub(crate) fn observations(a: &[u64], b: &[u64]) -> u8 {
 fn check(f: &Logic, p: &Plan, a: &Design, pins: &Signals, l: &Machine, r: &Machine) -> Res<bool> {
     let _flow = crate::general::profile::group("processor_check");
     let stage_timer = crate::general::profile::group("state_setup");
-    let (ops, _) = f.snapshot();
+    let ops = f.operations().to_vec();
     let mut boundary = vec![];
     for m in [l, r] {
         for (id, w) in &m.q {
@@ -2327,7 +2327,7 @@ pub fn reset_equivalence(p: &Plan, f: &Logic, a: &Design, b: &Design) -> Res<boo
             }
         }
     }
-    let (ops, _) = f.snapshot();
+    let ops = f.operations().to_vec();
     let Some(sample) = simulate(f, p, a, &pins, &l, &r, &ops, &state)? else {
         return Ok(false);
     };

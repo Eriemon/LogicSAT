@@ -306,6 +306,23 @@ def optimization_paths(tmp):
     strict_outputs(tmp)
     a, b = tmp / "ref.sv", tmp / "candidate.sv"
     args = ["equiv", "m", str(a), "--", str(b), "-verify", "-timeout", "10"]
+    # Constant shift stages may be interleaved with a symbolic selector.
+    head = "module m(input [7:0] a, input s, output [7:0] y); assign y="
+    for operator in ("<<", ">>"):
+        a.write_text(head + f"a {operator} {{1'b1,s,1'b1}}; endmodule")
+        expr = f"s ? (a {operator} 7) : (a {operator} 5)"
+        for fault in (0, 1):
+            b.write_text(head + f"({expr}) ^ 8'd{fault}; endmodule")
+            for tool in (RUST, RATTLE):
+                execute(tool, args[:-2], ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+    # A truncated carry must not reappear across a concatenation boundary.
+    a.write_text(head + "{s, (a[6:0] + 7'd1)}; endmodule")
+    for fault in (0, 1):
+        b.write_text(head + ("{s,a[6:0]} + 8'd1" if fault else
+                             "{s,7'd0} | ((a + 8'd1) & 8'd127)") + "; endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
+
     # Reverse parity across enough inputs to grow both BDD tables. An
     # isolated fault requires an exact model, even when probes miss it.
     parity = "module m(input [15:0] a, output y); assign y="
@@ -373,6 +390,15 @@ def optimization_paths(tmp):
             execute(exe, args, ["COUNTEREXAMPLE" if fault else "EQUIVALENT"], fault)
 
     a.write_text("module m(input a,b,output y); assign y=a&b; endmodule")
+    # An asserted AND forces both inputs. Its complement leaves choices,
+    # and a contradictory input must still be independently rejected.
+    for exe in (RUST, RATTLE):
+        query = ["sat", "m", a, "-show-ports", "-verify", "-set", "y"]
+        _, lines = execute(exe, query + ["1"], ["SATISFIABLE"])
+        require(all(f"v 1 {pin} 1" in lines for pin in ("a", "b", "y")), lines)
+        execute(exe, query + ["1", "-set", "a", "0"], ["UNSATISFIABLE"], 1)
+        _, lines = execute(exe, query + ["0", "-all"], ["SATISFIABLE"] * 3)
+        require(lines[-1] == "c EXHAUSTED 3", lines)
     # Every input assignment is visible with -show-ports. With only y,
     # three assignments collapse to one observation and must not repeat.
     _, lines = execute(RATTLE, ["sat", "m", a, "-all", "-show-ports"], ["SATISFIABLE"] * 4)

@@ -75,7 +75,14 @@ impl Graph {
     fn gate(&mut self, op: u32, a: u32, b: u32) -> u32 {
         // Keep at least one empty slot, including for the very first gate.
         if (self.nodes.len() - self.inputs) * 4 >= self.unique.len() * 3 {
-            self.unique = vec![0; (self.unique.len() * 2).max(64)];
+            // Wide arithmetic cones pass several doubling thresholds in
+            // one expansion. Grow faster only after the first table fills.
+            let slots = match self.unique.len() {
+                0 => 64,
+                n if n < 4096 => n * 4,
+                n => n * 2,
+            };
+            self.unique = vec![0; slots];
             for i in 1..self.nodes.len() {
                 if self.nodes[i].0 != 0 {
                     let slot = self.slot(self.nodes[i]);
@@ -257,16 +264,20 @@ impl Graph {
         let used_x = x.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
         let used_y = y.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
         if used_x == 0 || used_y == 0 { return vec![0; n]; }
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(used_y);
         for (k, &bit) in y[..used_y].iter().enumerate() {
-            let mut row = vec![0; k];
-            for &a in &x[..n-k] { row.push(self.and(a, bit)); }
+            let mut row = vec![0; n];
+            if bit != 0 {
+                for (dst, &a) in row[k..].iter_mut().zip(&x[..used_x]) {
+                    *dst = self.and(a, bit);
+                }
+            }
             rows.push(row);
         }
         let mut span = 1;
         while rows.len() > 1 {
             span *= 2;
-            let mut next = Vec::new();
+            let mut next = Vec::with_capacity(rows.len().div_ceil(2));
             for (i, pair) in rows.chunks(2).enumerate() {
                 if pair.len() == 1 { next.push(pair[0].clone()); }
                 else {

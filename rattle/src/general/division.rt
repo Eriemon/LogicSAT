@@ -215,7 +215,10 @@ pub fn prove(
         }
     }
     let (quotient, remainder) = target?;
-    let (ops, observed) = f.snapshot();
+    // No graph mutation after matching the concrete recurrence. Keep only
+    // selected cuts instead of cloning every gate and observation.
+    let ops = f.operations();
+    let observed = f.division_words.as_ref()?.borrow();
     // X-free division by zero is checked directly on the two output cones.
     let mut dd = Diagram::new();
     let mut map = vec![0; ops.len()];
@@ -244,8 +247,8 @@ pub fn prove(
     // bits, is proved equal under the range invariant before reuse.
     let mut cuts = vec![vec![]; n + 1];
     let mut seen = BTreeSet::new();
-    for w in observed.into_iter().rev() {
-        if w.len() < m || w.len() > n + 3 || !seen.insert(w.clone()) {
+    for w in observed.iter().rev() {
+        if w.len() < m || w.len() > n + 3 || !seen.insert(w) {
             continue;
         }
         let mask = w
@@ -256,7 +259,7 @@ pub fn prove(
         }
         let end = n - mask.trailing_zeros() as usize;
         if mask == ((1u64 << end) - 1) << (n - end) {
-            cuts[end].push(w);
+            cuts[end].push(w.clone());
         }
     }
     Target {

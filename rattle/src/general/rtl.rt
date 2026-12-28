@@ -116,6 +116,10 @@ fn uncomment(text: &str) -> Res<String> {
 // A sized or unsized base token may be separated from the value
 // by whitespace or a macro expansion. A sign precedes the size.
 fn needs_digits(token: &str) -> bool {
+    // Only a trailing base marker can require a following token.
+    if !matches!(token.as_bytes().last(), Some(b'd' | b'D' | b'h' | b'H' | b'b' | b'B' | b'o' | b'O')) {
+        return false;
+    }
     let Some((size, suffix)) = token.split_once('\'') else {
         return false;
     };
@@ -189,16 +193,19 @@ fn lex_into(text: &str, tokens: &mut Vec<String>) -> Res<()> {
                 end += 1;
             }
         }
-        let token = s[..end].to_string();
+        let token = &s[..end];
         if tokens.len() > start && tokens.last().is_some_and(|v| needs_digits(v)) && token != "`" {
-            if matches!(token.as_str(), "-" | "+") {
+            if matches!(token, "-" | "+") {
                 return Err("place the sign before the sized literal".into());
             }
-            tokens.last_mut().unwrap().push_str(&token);
+            tokens.last_mut().unwrap().push_str(token);
         } else {
-            tokens.push(token);
+            tokens.push(token.to_owned());
         }
-        s = s[end..].trim_start();
+        s = &s[end..];
+        if s.as_bytes().first().is_some_and(|b| b.is_ascii_whitespace() || !b.is_ascii()) {
+            s = s.trim_start();
+        }
     }
     Ok(())
 }
@@ -219,7 +226,15 @@ pub(crate) fn unit(
     if text.contains('\\') {
         text = text.replace("\\\r\n", " ").replace("\\\n", " ");
     }
+    output.reserve((text.len() / 5).min(4096));
     for line in text.lines().map(str::trim) {
+        if !line.contains('`') {
+            if *enabled.last().unwrap() {
+                lex_into(line, &mut output)?;
+                if output.len() > 600_000 { return Err("source token limit".into()); }
+            }
+            continue;
+        }
         let mut fields = line.split_whitespace();
         let Some(key) = fields.next() else { continue };
         let active = *enabled.last().unwrap();
@@ -271,7 +286,6 @@ pub(crate) fn unit(
             "`undef" => {
                 macros.remove(fields.next().ok_or("expected undef")?);
             }
-            _ if !line.contains('`') => lex_into(line, &mut output)?,
             _ => {
                 let mut it = lex(line)?.into_iter();
                 while let Some(tok) = it.next() {

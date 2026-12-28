@@ -123,12 +123,12 @@ fn execute(args: Vec<String>) -> Res<bool> {
         }
         return Ok(true);
     }
-    let plans = match (args[0].as_str(), args.len()) {
-        ("eqy", _) => vec![script::job(&args[1..])?],
+    let mut plans = match (args[0].as_str(), args.len()) {
+        ("eqy", _) => return evaluate(&mut script::job(&args[1..])?, None),
         ("-p", 2) => script::yosys(&args[1])?,
         ("-s", 2) => script::yosys(&fs::read_to_string(&args[1]).map_err(|e| e.to_string())?)?,
         _ => {
-            let plan = equiv::Plan::parse(&args)?;
+            let mut plan = equiv::Plan::parse(&args)?;
             // Parse once so a declined fast query keeps the original deadline.
             if plan.mode == "equiv" && args.len() >= 7 && args[3] == "--" && args[args.len()-2] == "-timeout"
                 && plan.left.len() == 1 && plan.right.len() == 1
@@ -147,12 +147,12 @@ fn execute(args: Vec<String>) -> Res<bool> {
                 if let Ok(status) = crate::run(&args[..args.len()-2], Some(inputs)) {
                     return Ok(status == 0);
                 }
-                return evaluate(plan, Some((&left, &right)));
+                return evaluate(&mut plan, Some((&left, &right)));
             }
-            vec![plan]
+            return evaluate(&mut plan, None);
         }
     };
-    for plan in plans {
+    for plan in &mut plans {
         if !evaluate(plan, None)? {
             return Ok(false);
         }
@@ -160,7 +160,7 @@ fn execute(args: Vec<String>) -> Res<bool> {
     Ok(true)
 }
 
-fn evaluate(mut p: equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
+fn evaluate(p: &mut equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
     if !p.rules.delay.is_zero() {
         eprintln!(
             "> INFO: [eqy] native preparation delay {} s",
@@ -169,6 +169,9 @@ fn evaluate(mut p: equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
         std::thread::sleep(p.rules.delay);
     }
     let mut f = logic::Logic::new(p.undef);
+    if !p.undef && p.arithmetic_query() {
+        f.division_words = Some(Default::default());
+    }
     f.gold_x = p.gold_x;
     f.synth = p.synth;
     f.inspect = p.mode == "read" && p.ip_boundary.is_none();
@@ -319,6 +322,9 @@ fn evaluate(mut p: equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
         a.seed_undriven_outputs()?;
         return job.run(&f, &a, &p.top);
     }
+    if a.inputs.len() != 2 || a.outputs.len() != 2 {
+        f.division_words = None;
+    }
     a.check_drivers(&f)?;
     if p.mode == "assertpmux" {
         let frame = a.frame(&f, &equiv::fresh(&f, &a.inputs), &equiv::fresh(&f, &a.regs))?;
@@ -409,7 +415,7 @@ fn evaluate(mut p: equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
     if let Some(k) = p.eqy_depth {
         let peer = b.as_ref().ok_or("missing gate design")?;
         let mut rules = std::mem::take(&mut p.rules);
-        rules.bind(&mut p, &a, peer)?;
+        rules.bind(p, &a, peer)?;
         if !rules.setup {
             rules.check_memories(&f, &a, peer)?;
         }
@@ -479,12 +485,12 @@ fn evaluate(mut p: equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
         println!("UNKNOWN no proving strategy selected");
         false
     } else if p.pdk.is_some() {
-        netlist::reset_equivalence(&p, &f, &a, b.as_ref().ok_or("missing cell netlist")?)?
+        netlist::reset_equivalence(p, &f, &a, b.as_ref().ok_or("missing cell netlist")?)?
     } else if let Some((top, job)) = &p.warmup {
         let gate = b.as_ref().ok_or("missing gate for writeback")?;
-        netlist::compare(&p, &f, &a, gate, &left, &right, top, job)?
+        netlist::compare(p, &f, &a, gate, &left, &right, top, job)?
     } else {
-        equiv::run(&p, &a, b.as_ref(), &f)?
+        equiv::run(p, &a, b.as_ref(), &f)?
     };
     if p.induct && !p.rules.setup {
         if let Some(k) = p.eqy_depth {

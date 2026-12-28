@@ -167,7 +167,7 @@ pub fn close(f: &Logic, links: &HashMap<Lit, Lit>, rails: &[(Lit, Lit)]) -> Res<
     if n > 8192 || cone.len() > 200_000 {
         return Err("feedback component exceeds budget".into());
     }
-    let mut image: Vec<_> = (0..f.snapshot().0.len() as Lit).collect();
+    let mut image: Vec<_> = (0..f.operations().len() as Lit).collect();
     let mut apply = |values: &[Lit]| {
         for (&key, &value) in vars.iter().zip(values) {
             image[key as usize] = value;

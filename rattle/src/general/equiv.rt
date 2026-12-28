@@ -101,6 +101,12 @@ pub fn parse_word(f: &Logic, value: &str, width: usize) -> Res<Word> {
 }
 
 impl Plan {
+    pub(crate) fn arithmetic_query(&self) -> bool {
+        self.mode == "equiv" && !self.partition && self.steps.is_none()
+            && self.dump.is_empty() && self.settings.is_empty() && !self.assumes
+            && !self.ignore_zero && self.defined.is_empty() && !self.gold_x
+    }
+
     pub fn parse(args: &[String]) -> Res<Self> {
         Self::parse_with_source(args, None)
     }
@@ -932,16 +938,7 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
         } else {
             None
         };
-        if p.mode == "equiv"
-            && !p.partition
-            && p.steps.is_none()
-            && p.dump.is_empty()
-            && p.settings.is_empty()
-            && !p.assumes
-            && !p.ignore_zero
-            && p.defined.is_empty()
-            && !p.gold_x
-        {
+        if p.arithmetic_query() {
             if let Some(g) = &other {
                 let _span = crate::general::profile::start(crate::general::profile::Stage::Arithmetic);
                 let pairs: Vec<_> = a
@@ -1034,7 +1031,9 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
         }
     }
     let proof = frames.iter().any(|r| !r.failures.is_empty());
-    if proof && !goals.is_empty() {
+    if proof && !goals.is_empty()
+        && (goals.iter().any(|&l| l != T) || p.deadline.is_some_and(|d| Instant::now() >= d))
+    {
         match test(f, &goals, p.deadline)? {
             Verdict::Refuted(_) => return Err("unsatisfiable assumptions".into()),
             Verdict::Open => {
@@ -1086,16 +1085,17 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
         goals.push(bad);
     }
     // Enumerate distinct observations, never the auxiliary CNF variables.
-    let observed: Vec<Bit> = frames
-        .iter()
-        .flat_map(|row| {
-            row.display.iter().flat_map(|(_, bits, other)| {
-                bits.iter().copied().chain(other.iter().flatten().copied())
-            })
-        })
-        .collect();
+    let mut observed = vec![];
     let mut projection = vec![];
     if p.limit > 1 || p.max_unknown {
+        for row in &frames {
+            for (_, bits, other) in &row.display {
+                observed.extend_from_slice(bits);
+                if let Some(peer) = other {
+                    observed.extend_from_slice(peer);
+                }
+            }
+        }
         projection.extend(observed.iter().flat_map(|b| [b.one, b.zero]));
     }
     let mut unknowns = vec![];

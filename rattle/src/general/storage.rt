@@ -458,6 +458,12 @@ pub fn lower(lib: &mut Library, f: &Logic, edges: bool) -> Res<()> {
         if !edges {
             synchronous_loads(m, f, &mut old)?;
         }
+        // Only implicit latch candidates consult the feedback map. Keep
+        // explicit cells and any pending initial-state redirection intact.
+        let inferred = m.body.iter().any(|a| matches!(a, Action::Active(events, _, false) if events.is_empty()));
+        if !inferred && old.is_empty() && !m.body.iter().any(|a| matches!(a, Action::Instance(..))) {
+            continue;
+        }
         let graph = crate::general::feedback::Muxes::new(m);
         let mut written = BTreeMap::<String, Vec<bool>>::new();
         for item in std::mem::take(&mut m.body) {

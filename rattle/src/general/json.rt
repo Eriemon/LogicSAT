@@ -7,6 +7,7 @@ use super::rtl::Res;
 pub enum Value {
     Null,
     Bool(bool),
+    Unsigned(u64),
     Number(String),
     Text(String),
     Array(Vec<Value>),
@@ -25,7 +26,7 @@ impl Value {
     }
     pub fn is_string(&self) -> bool { self.as_str().is_some() }
     pub fn as_u64(&self) -> Option<u64> {
-        if let Self::Number(s) = self { s.parse().ok() } else { None }
+        if let Self::Unsigned(n) = self { Some(*n) } else { None }
     }
     pub fn get(&self, k: &str) -> Option<&Value> { self.as_object()?.get(k) }
 }
@@ -136,11 +137,14 @@ impl Reader<'_> {
             return Ok(Value::Array(v));
         }
         if self.peek() == b'"' { return Ok(Value::Text(self.string()?)); }
-        for (word, v) in [("null", Value::Null), ("true", Value::Bool(true)), ("false", Value::Bool(false))] {
-            if self.data[self.i..].starts_with(word.as_bytes()) {
-                self.i += word.len();
-                return Ok(v);
+        if !self.peek().is_ascii_digit() && self.peek() != b'-' {
+            for (word, v) in [("null", Value::Null), ("true", Value::Bool(true)), ("false", Value::Bool(false))] {
+                if self.data[self.i..].starts_with(word.as_bytes()) {
+                    self.i += word.len();
+                    return Ok(v);
+                }
             }
+            return Err("missing digits".into());
         }
         let start = self.i;
         self.take(b'-');
@@ -150,7 +154,13 @@ impl Reader<'_> {
             if !self.take(b'-') { self.take(b'+'); }
             self.digits()?;
         }
-        Ok(Value::Number(std::str::from_utf8(&self.data[start..self.i]).unwrap().to_owned()))
+        // Wire IDs are reused during dependency analysis and cell evaluation.
+        // Preserve non-integers and out-of-range values as distinct JSON values.
+        let text = std::str::from_utf8(&self.data[start..self.i]).unwrap();
+        match text.parse::<u64>() {
+            Ok(n) => Ok(Value::Unsigned(n)),
+            Err(_) => Ok(Value::Number(text.to_owned())),
+        }
     }
 }
 

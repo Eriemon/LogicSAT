@@ -262,12 +262,18 @@ impl<'a> Design<'a> {
         let mut state = Vec::new();
         let mut scan = body;
         let mut has_x = false;
+        let mut in_generate = false;
         while scan < t.len() {
             has_x |= t[scan] == "1'bx";
             // These constructs cannot be elaborated by item/stmt. Decline
             // before building a potentially expensive graph for either side.
-            if matches!(t[scan], "function"|"casez"|"casex"|"%"|"/") {
-                return Err("requires general elaboration".into());
+            match t[scan] {
+                "generate" => in_generate = true,
+                "endgenerate" => in_generate = false,
+                "function"|"casez"|"casex"|"%"|"/" => return Err("requires general elaboration".into()),
+                "if"|"always"|"always_comb"|"genvar" if in_generate =>
+                    return Err("requires general generate elaboration".into()),
+                _ => {}
             }
             if t[scan] == "always" && t.get(scan + 2) == Some(&"(") && t.get(scan + 3) == Some(&"posedge") {
                 let c = *t.get(scan + 4).ok_or("missing clock")?;
@@ -562,6 +568,17 @@ impl<'a> Expr<'a> {
                 for (i, &s) in b.iter().enumerate() {
                     if s == 0 { continue; }
                     let k = n.min(1 << i.min(9));
+                    if s == 1 {
+                        // A constant selector needs no alternate word.
+                        if op == "<<" {
+                            a.copy_within(..n-k, k);
+                            a[..k].fill(0);
+                        } else {
+                            a.copy_within(k.., 0);
+                            a[n-k..].fill(0);
+                        }
+                        continue;
+                    }
                     let mut tmp = vec![0; n];
                     if op == "<<" { tmp[k..].copy_from_slice(&a[..n-k]); }
                     else { tmp[..n-k].copy_from_slice(&a[k..]); }
@@ -984,11 +1001,15 @@ impl<'a, 'b> Parser<'a, 'b> {
                 if label.len() != x.len() && (label.len() > 32 || x.len() > 32) {
                     return Err("ambiguous case extension".into());
                 }
-                let mut key = x.clone();
-                key.resize(x.len().max(label.len()), 0);
-                label.resize(key.len(), 0);
                 self.eat(":")?;
-                let match_bit = self.g.diff(&key, &label) ^ 1;
+                let match_bit = if x.len() >= label.len() {
+                    label.resize(x.len(), 0);
+                    self.g.diff(&x, &label) ^ 1
+                } else {
+                    let mut key = x.clone();
+                    key.resize(label.len(), 0);
+                    self.g.diff(&key, &label) ^ 1
+                };
                 let active = self.g.and(match_bit, seen ^ 1);
                 seen = self.g.or(seen, match_bit);
                 self.guard = self.g.and(parent, active);

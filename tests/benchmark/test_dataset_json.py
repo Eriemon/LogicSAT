@@ -303,7 +303,7 @@ def inputs(group="original"):
 
 
 @lru_cache(maxsize=2)
-def _temporary(group, from_pipe=False):
+def _temporary(group, mode="--run"):
     """Expand one test population into a private, process-lifetime directory."""
     if group not in ("original", "repairs"):
         raise ValueError(group)
@@ -323,20 +323,22 @@ def _temporary(group, from_pipe=False):
         owner = tempfile.TemporaryDirectory(prefix=prefix)
     dest = Path(owner.name)
     (dest / "files").mkdir()
-    if from_pipe:
-        doc = json.load(sys.stdin.buffer)
+    if mode == "--repair-pairs":
+        records = (json.loads(line) for line in sys.stdin.buffer)
     else:
-        doc = json.loads(OUTPUT.read_bytes())
+        doc = json.load(sys.stdin.buffer) if mode == "--repair-input" else json.loads(OUTPUT.read_bytes())
+        originals = {r["id"]: r for r in doc["original"]} if group == "repairs" else {}
+        records = ((r, originals[r["original_id"]]["source"] if group == "repairs" else None)
+                   for r in doc[group])
     seen = set()
     written = set()
     encode = json.JSONEncoder(ensure_ascii=False).encode
     directory = owner.name + os.sep
-    originals = {r["id"]: r for r in doc["original"]} if group == "repairs" else {}
     with (dest / "manifest.jsonl").open("x", encoding="utf-8", newline="\n") as stream:
-        for record in doc[group]:
+        for record, original_source in records:
             row, data = unpack(record)
             if group == "repairs":
-                source = originals[record["original_id"]]["source"].encode()
+                source = original_source.encode()
                 row["origin"]["source"] = "files/" + sha256(source).hexdigest() + ".sv"
             if row["id"] in seen:
                 raise ValueError(row["id"])
@@ -357,8 +359,9 @@ def _temporary(group, from_pipe=False):
 if __name__ == "__main__":
     if len(sys.argv) == 1:
         main()
-    elif len(sys.argv) >= 4 and (sys.argv[1] == "--run" or sys.argv[1:3] == ["--repair-input", "repairs"]):
-        owner = _temporary(sys.argv[2], sys.argv[1] == "--repair-input")
+    elif len(sys.argv) >= 4 and (sys.argv[1] == "--run" or
+            (sys.argv[1] in ("--repair-input", "--repair-pairs") and sys.argv[2] == "repairs")):
+        owner = _temporary(sys.argv[2], sys.argv[1])
         env = dict(os.environ, LOGICSAT_INPUT_DIR=owner.name)
         raise SystemExit(subprocess.run(sys.argv[3:], env=env).returncode)
     else:

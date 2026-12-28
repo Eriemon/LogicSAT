@@ -697,12 +697,27 @@ fn expand(
 
 pub fn link(lib: &mut Library, name: &str, f: &Logic) -> Res<()> {
     let _span = crate::general::profile::start(crate::general::profile::Stage::Link);
+    // No expansion or clock normalization is needed for plain assigns.
+    // Pad conversion still validates every driver and can add declarations.
+    if let Some(top) = lib.get_mut(name) {
+        if top.synchronous.is_empty() && top.body.iter().all(|a| matches!(a, Action::Assign(..))) {
+            crate::general::cells::pads(top)?;
+            if !top.body.is_empty() && top.names.len() > 65536 {
+                return Err("module expansion budget".into());
+            }
+            return Ok(());
+        }
+    }
     let mut top = lib
         .remove(name)
         .ok_or_else(|| format!("missing top {name}"))?;
     crate::general::cells::pads(&mut top)?;
     for s in std::mem::take(&mut top.body) {
         expand(s, lib, &mut top, f, "", 0)?;
+    }
+    if top.synchronous.is_empty() {
+        lib.insert(name.to_string(), top);
+        return Ok(());
     }
     // Normalize scalar aliases and constant polarity changes only. A gated
     // or dynamically selected clock remains a distinct event source.

@@ -1,32 +1,48 @@
 //! Share the JSON input adapter with the Python test suite.
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 
 // Validate the entire JSON in the existing driver. Only the repair records
 // and their original counterparts are needed by the Python materializer.
-fn repair_inputs(root: &Path) -> io::Result<Vec<u8>> {
-    let bytes = std::fs::read(root.join("dataset/logicsat-dataset.json"))?;
-    let mut doc: Value = serde_json::from_slice(&bytes)?;
+fn repair_inputs(root: &Path, mut pipe: impl Write) -> io::Result<()> {
+    let text = std::fs::read_to_string(root.join("dataset/logicsat-dataset.json"))?;
+    let doc: Value = serde_json::from_str(&text)?;
     let invalid = || io::Error::other("invalid repair references");
     let repairs = doc["repairs"].as_array().ok_or_else(invalid)?;
-    let ids: BTreeSet<_> = repairs.iter()
-        .map(|r| r["original_id"].as_str().map(str::to_owned).ok_or_else(invalid))
+    let mut sources: BTreeMap<_, Option<&str>> = repairs.iter()
+        .map(|r| r["original_id"].as_str().map(|id| (id, None)).ok_or_else(invalid))
         .collect::<io::Result<_>>()?;
-    if repairs.len() != 149 || ids.len() != repairs.len() {
+    if repairs.len() != 149 || sources.len() != repairs.len() {
         return Err(invalid());
     }
-    let originals = doc["original"].as_array_mut().ok_or_else(invalid)?;
+    let originals = doc["original"].as_array().ok_or_else(invalid)?;
     if originals.len() != 1842 {
         return Err(invalid());
     }
-    originals.retain(|r| r["id"].as_str().is_some_and(|id| ids.contains(id)));
-    if originals.len() != ids.len() {
+    for row in originals {
+        if let Some(slot) = row["id"].as_str().and_then(|id| sources.get_mut(id)) {
+            if slot.replace(row["source"].as_str().ok_or_else(invalid)?).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    if sources.values().any(Option::is_none) {
         return Err(invalid());
     }
-    Ok(serde_json::to_vec(&doc)?)
+    // One complete pair per line lets the adapter start hashing and writing
+    // while the next pair is encoded. Embedded RTL newlines are JSON escapes.
+    let mut buf = Vec::new();
+    for row in repairs {
+        let id = row["original_id"].as_str().ok_or_else(invalid)?;
+        buf.clear();
+        serde_json::to_writer(&mut buf, &(row, sources[id]))?;
+        buf.push(b'\n');
+        pipe.write_all(&buf)?;
+    }
+    Ok(())
 }
 
 pub fn directory(root: &Path) -> std::io::Result<PathBuf> {
@@ -36,9 +52,9 @@ pub fn directory(root: &Path) -> std::io::Result<PathBuf> {
     // The parent owns the temporary directory through the entire child run.
     let group = std::env::var("LOGICSAT_GROUP").unwrap_or_else(|_| "original".to_string());
     let mut adapter = Command::new("python3");
-    adapter.arg("-B").arg(root.join("tests/benchmark/test_dataset_json.py"));
+    adapter.args(["-B", "-S"]).arg(root.join("tests/benchmark/test_dataset_json.py"));
     if group == "repairs" {
-        adapter.arg("--repair-input").stdin(Stdio::piped());
+        adapter.arg("--repair-pairs").stdin(Stdio::piped());
     } else {
         adapter.arg("--run");
     }
@@ -49,9 +65,7 @@ pub fn directory(root: &Path) -> std::io::Result<PathBuf> {
         // Decode concurrently with Python startup. Close the pipe and reap
         // the child even when parsing or writing the document fails.
         let mut child = adapter.spawn()?;
-        let mut pipe = child.stdin.take().unwrap();
-        let sent = repair_inputs(root).and_then(|payload| pipe.write_all(&payload));
-        drop(pipe);
+        let sent = repair_inputs(root, child.stdin.take().unwrap());
         let status = child.wait()?;
         sent?;
         status

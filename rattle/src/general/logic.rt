@@ -75,9 +75,9 @@ struct Graph {
     intern: HashMap<Op, Lit>,
     valid: HashMap<Bit, Lit>,
     weights: HashMap<Word, Columns>,
+    weight_widths: u128,
     differences: HashMap<Word, (Word, Word)>,
     quotients: HashMap<(Word, u128), Word>,
-    observed: Vec<Vec<Lit>>,
     samples: Vec<u64>,
     // Exact equations for compressor outputs, in construction order.
     adders: Vec<(Lit, Lit, [Lit; 3])>,
@@ -86,6 +86,8 @@ struct Graph {
 
 pub struct Logic {
     data: RefCell<Graph>,
+    // Candidate remainder words are only consumed by division::prove.
+    pub(crate) division_words: Option<RefCell<Vec<Vec<Lit>>>>,
     // Present only while recording operands from the original RTL.
     pub(crate) operands: Option<RefCell<Vec<(Word, Option<u128>, Lit)>>>,
     pub undef: bool,
@@ -115,6 +117,7 @@ impl Logic {
             }),
             undef,
             operands: None,
+            division_words: None,
             gold_x: false,
             x_sensitive: std::cell::Cell::new(false),
             inspect: false,
@@ -462,7 +465,16 @@ impl Logic {
     // result without an upper bound establishing that no carry was dropped.
     fn columns(&self, a: &[Bit], width: usize) -> Columns {
         let d = self.data.borrow();
+        // The caller only consumes columns for real bits. Keep width for
+        // the overflow test even if a is a narrow concatenation fragment.
+        let count = width.min(a.len());
         for len in (1..=a.len()).rev() {
+            // A zero-extended word may reuse a shorter sum. Only hash
+            // prefixes whose width has actually been stored in this graph.
+            if len <= 128 && d.weight_widths & (1u128 << (len - 1)) == 0 {
+                if a[len - 1] != ZERO { break; }
+                continue;
+            }
             if let Some(cols) = d.weights.get(&a[..len]) {
                 if width <= len
                     || (len < 128
@@ -474,11 +486,11 @@ impl Logic {
                             })
                             .is_some_and(|v| v < (1u128 << len)))
                 {
-                    let mut result = cols[..width.min(cols.len())].to_vec();
+                    let mut result = cols[..count.min(cols.len())].to_vec();
                     for t in a.iter().take(width).skip(len) {
                         result.push(vec![t.one]);
                     }
-                    result.resize_with(width, Vec::new);
+                    result.resize_with(count, Vec::new);
                     return result;
                 }
             }
@@ -486,12 +498,8 @@ impl Logic {
                 break;
             }
         }
-        (0..width)
-            .map(|i| {
-                a.get(i)
-                    .filter(|&&b| b != ZERO)
-                    .map_or_else(Vec::new, |b| vec![b.one])
-            })
+        a[..count].iter()
+            .map(|&b| if b == ZERO { Vec::new() } else { vec![b.one] })
             .collect()
     }
 
@@ -580,13 +588,13 @@ impl Logic {
         if result.len() > 128 || !result.iter().all(|v| v.known()) {
             return result;
         }
-        let mut terms = vec![vec![]; result.len()];
+        let mut terms = Vec::with_capacity(result.len());
         let mut offset = 0;
         for word in words {
             let width = result.len() - offset;
-            for (i, col) in self.columns(&word, width).into_iter().enumerate() {
-                terms[offset + i].extend(col);
-            }
+            // Query with the full remaining width, so that a modular
+            // identity is never widened. The extension columns are empty.
+            terms.extend(self.columns(&word, width));
             offset += word.len();
         }
         self.remember(&result, terms);
@@ -598,6 +606,9 @@ impl Logic {
         {
             let mut d = self.data.borrow_mut();
             if d.weights.len() < 32768 {
+                if out.len() <= 128 {
+                    d.weight_widths |= 1u128 << (out.len() - 1);
+                }
                 d.weights
                     .entry(out.clone())
                     .or_insert(terms);
@@ -1162,10 +1173,11 @@ impl Logic {
         Ok(images)
     }
     pub fn observe(&self, w: &Word) {
+        let Some(words) = &self.division_words else { return };
         if (3..=129).contains(&w.len()) && w.iter().all(|b| b.one != 0 && b.known()) {
-            let mut d = self.data.borrow_mut();
-            if d.observed.len() < 32768 {
-                d.observed.push(w.iter().map(|b| b.one).collect());
+            let mut words = words.borrow_mut();
+            if words.len() < 32768 {
+                words.push(w.iter().map(|b| b.one).collect());
             }
         }
     }
@@ -1175,10 +1187,6 @@ impl Logic {
     }
     pub fn node(&self, id: Lit) -> Op {
         self.data.borrow().ops[id as usize]
-    }
-    pub fn snapshot(&self) -> (Vec<Op>, Vec<Vec<Lit>>) {
-        let d = self.data.borrow();
-        (d.ops.clone(), d.observed.clone())
     }
 
     // Probe only for existence of a fallthrough. Each lane represents a
