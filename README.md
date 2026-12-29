@@ -89,7 +89,7 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
   <img src="assets/readme/benchmark.png" width="100%" alt="LogicSAT-rust and LogicSAT-rattle compared with Yosys SAT and EQY on 410 checks with valid results from all four tools.">
 </p>
 
-在同一台 Linux 主机上，v1.2.0 发布前的 Rust 和 Rattle 构建在 506 对组合 RTL 和 8 项公开检查中均符合清单预期。四款工具共同通过 410 项，Rattle 在其中 408 项快于 Rust，几何平均加速比为 **1.58×**。图中每类展示加速最高的一例，汇总使用全部 410 项。另 104 项因超时或未通过验收而排除。[测量方法与完整结果](docs/rattle/comparison.md) · [位宽修复与 LS-1278 的仿真差异](docs/rattle/integrity-audit.md)
+在同一台 Linux 主机上，本地 Rust 和 Rattle 构建均在 506 对组合 RTL 和 8 项公开检查中给出清单预期结果。四款工具共同通过 410 项，每个有效结果取 31 次计时的中位数。Rattle 在其中 410 项快于 Rust，几何平均加速比为 **2.37×**。每类展示加速最高的一例。其余 104 项因参考工具超时或未通过验收而未计入四方汇总。[测量方法与完整结果](docs/rattle/comparison.md) · [优化与回退](docs/rattle/spawn-latency.md) · [LS-1278 仿真差异](docs/rattle/integrity-audit.md)
 
 ## 功能入口
 

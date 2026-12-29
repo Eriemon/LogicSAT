@@ -2,14 +2,101 @@
 
 ## 最新四工具对照
 
-[性能图](../../assets/readme/benchmark.png) 使用本地修复版 Rust Linux musl、Rattle、EQY 0.71-3-gd35005d 与 Yosys 0.71+243。图中两个程序来自 v1.2.0 发布前的[位宽修复](integrity-audit.md)构建，当时仍显示 1.1.0。正式附件的验证结果见 [v1.2.0 发布说明](../release/v1.2.0.md)。公开 RTL 和内联数据不变，四款工具均用本轮独立实测时间。
+[性能图](../../assets/readme/benchmark.png) 对应 v1.2.0 后的本地工作区构建。在 server_6 使用 EQY 0.71-3-gd35005d、Yosys 0.71+243、Rust musl 和 Rattle 实测全部 514 项。每个有效结果均有一次预热与 31 次正式调用。图中每类只展示相对 Rust 加速最高的一项，汇总覆盖所有共同有效的 410 项。
+
+|程序|Linux 文件大小|相对 Yosys SAT|相对 EQY|同时快于两款参考工具|
+|---|---:|---:|---:|---:|
+|LogicSAT-rust|6.66 MB|13.9×|137.8×|410/410|
+|LogicSAT-rattle|7.15 MB|32.9×|326.7×|410/410|
+
+The four tools produced valid results on 410 of 514 checks. The local Rattle build was faster than Rust on 410 of these checks, with a geometric mean speedup of 2.37×. Each time is the median of 31 measured launches after one warm-up. The previous measurements remain separate. See the [ablation report](spawn-latency.md) and [LS-1278 replay discrepancy](integrity-audit.md).
+
+### 覆盖与统计
+
+|程序|符合预期|超时|其他未通过|
+|---|---:|---:|---:|
+|EQY|410|82|22|
+|Yosys SAT|421|93|0|
+|LogicSAT-rust|514|0|0|
+|LogicSAT-rattle|514|0|0|
+
+- 四方交集含 288 项组合证明、114 项组合反例和 8 项公开检查。另有 104 项至少一款工具未通过，保留全部尝试记录，不用超时时限填补耗时。共同有效的 410 项与原图逐项一致。
+- 只比较 LogicSAT，Rattle 在 506 对原件中有 506 项快于 Rust，几何平均加速 2.67×。计入 8 项公开检查后有 514/514 项更快，几何平均加速 2.70×。原件含 171 份按字节去重的参考源码。
+- 两个程序在这 410 项上分别快于两款参考工具。此前两版各有一项落后。
+- LS-1278 在清单两态语义下匹配，独立仿真仍有差异。若只在敏感性分析中排除该项，四方交集为 409，Rattle 相对 Rust 的几何平均加速为 2.374×。
+
+下表先取每一项 31 次正式样本的中位数，再对共同有效项汇总。单位为 ms。
+
+|工具|算术平均|中位数|几何平均|最大值|最长案例|
+|---|---:|---:|---:|---:|---|
+|EQY|1590.131|245.211|331.675|91259.437|LS-1265 · 20-bit multiplier · Variant 05|
+|Yosys SAT|517.459|22.155|33.446|20126.294|LS-1255 · 8-bit unsigned MAC · Variant 01|
+|LogicSAT-rust|3.425|2.058|2.408|173.349|LS-1478 · 24-bit unsigned MAC · Variant 07|
+|LogicSAT-rattle|1.171|0.840|1.015|18.949|LS-1478 · 24-bit unsigned MAC · Variant 07|
+
+|各工具最长案例的并集|EQY|Yosys SAT|Rust|Rattle|
+|---|---:|---:|---:|---:|
+|LS-1255|43953.036|20126.294|2.778|1.811|
+|LS-1265|91259.437|15874.286|3.011|1.831|
+|LS-1478|1969.209|1447.932|173.349|18.949|
+
+### 原图两项落后案例
+
+LS-1564 是四位减法器反例，LS-1567 是八位减法器证明。下表的时间均为 ms。P95 和最大值单独按每项正式样本计算，不替换中位数。
+
+|案例|程序|Yosys 中位|EQY 中位|程序中位|程序 P95|程序最大|CPU 中位|启动中位|排队最大|
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+|LS-1564|LogicSAT-rust|23.067|232.667|1.975|26.216|33.768|1.776|0.425|31.667|
+|LS-1564|LogicSAT-rattle|23.067|232.667|0.784|18.882|30.834|0.634|0.347|30.025|
+|LS-1567|LogicSAT-rust|27.342|258.125|2.243|10.117|10.180|2.005|0.428|8.115|
+|LS-1567|LogicSAT-rattle|27.342|258.125|0.827|6.734|10.820|0.659|0.370|9.931|
+
+全部 514 项的单次端到端调用仍有波动。下表按每次调用汇总，最长调用对应列出同一次的诊断数据。不同程序、不同电路规模混合后的统计仅描述该批工作负载，不能用来估算进程启动的纯开销。各段可能重叠。
+
+|程序|调用数|超过 20 ms|P95|P99|最长调用|墙钟|子进程 CPU|启动|子进程排队|
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|
+|LogicSAT-rust|15934|980|22.688|47.357|LS-1478|239.252|174.060|0.462|64.889|
+|LogicSAT-rattle|15934|175|9.690|21.721|LS-1256|129.955|4.153|0.487|4.229|
+
+### 共同有效项的长尾变化
+
+只取前后相同的 410 个案例。每个案例权重为 1，平均分配给该案例所有正式样本。按累计权重计算分位数，避免旧图的 9 次公开采样比 5 次私有采样占更大权重。两版 P99 和超过 20 ms 的比例均下降，但 P95 与最慢一次仍有上升。样本数、运行时段及系统负载不同，单次最大值的可比性有限。
+
+|程序|批次|正式样本|中位数|P95|P99|最大|超过 20 ms 的加权占比|
+|---|---|---:|---:|---:|---:|---:|---:|
+|LogicSAT-rust|v1.2.0 原图|2082|2.793|10.521|46.807|134.017|3.53%|
+|LogicSAT-rust|本轮|12710|2.124|11.861|34.391|239.252|2.38%|
+|LogicSAT-rattle|v1.2.0 原图|2082|1.842|4.527|33.896|102.643|2.48%|
+|LogicSAT-rattle|本轮|12710|0.871|7.232|19.353|129.955|0.94%|
+
+### 计时与复核范围
+
+[计时脚本](../tests/benchmark/test_four_tools.md) 在 CPU 12 至 23 上运行独立工作进程，每项固定一个逻辑核，四工具串行轮换，均启动新进程并计至退出、回收及读完输出。每次公开检查限时 90 秒，数据集限时 120 秒。某工具一次失败后终止该工具在此项的剩余采样，其他工具继续。两端均执行 memory_map 与 opt_clean，EQY 统一使用 group *。配置和服务器负载会影响相对速度。服务器未独占，首轮候选使用另外 12 个物理核，部分运行时段重叠。新旧图的变化包含测量实现、采样数、主机负载以及程序改动。代码收益单独用[相同驱动下的配对消融](spawn-latency.md)衡量，含 LS-1264 的已知回退。
+
+|JSON 分组|记录数|Rust 通过|Rattle 通过|
+|---|---:|---:|---:|
+|有标签原件|697|697|697|
+|无标签原件|1145|991|996|
+|独立修复版|149|149|149|
+
+两版各自 1,991 条记录除计时外与此前逐项一致。修复版未代替任何原件。正式数据在本地 results/rattle/launch-balanced 目录。four-tools.csv 是 514 条明细，latency.csv 按案例及工具保存延迟分布，measurements/inline.jsonl 包含实际采样。首轮候选在 results/rattle/spawn-latency。原图保留于 results/rattle/case-context/LogicSAT-4x6.png。
+
+|对象|SHA-256|
+|---|---|
+|Rust|`ad8098a213d3efc301c5328a0e3d73222d194b57606bdcbcb28a91c681eb9bee`|
+|Rattle|`d5f7473406d4cb51d3e18c22b13b610e403293338247829719fd3088ca24e6c8`|
+|原始 JSON|`bfca394b2bd030446b5e1bd1f42cde31d400905b4faa4b68b7a0f4e9b3190b24`|
+
+## v1.2.0 发布前的历史对照
+
+当时的性能图 使用本地修复版 Rust Linux musl、Rattle、EQY 0.71-3-gd35005d 与 Yosys 0.71+243。图中两个程序来自 v1.2.0 发布前的[位宽修复](integrity-audit.md)构建，当时仍显示 1.1.0。正式附件的验证结果见 [v1.2.0 发布说明](../release/v1.2.0.md)。公开 RTL 和内联数据不变，四款工具均用本轮独立实测时间。
 
 |程序|Linux 文件大小|相对 Yosys SAT|相对 EQY|同时快于两款参考工具|
 |---|---:|---:|---:|---:|
 |LogicSAT-rust|6.66 MB|8.5×|84.4×|409/410|
 |LogicSAT-rattle|7.15 MB|13.5×|133.7×|409/410|
 
-Both LogicSAT binaries matched all 514 expected results. The figure uses the 410 checks meeting the criteria for all four tools. Rattle was faster than Rust in 408 of those checks, with a geometric mean speedup of 1.58×. The two local builds include fixes for case widths and signed parameters. The default two-state model still disagrees with RTL replay on LS-1278. See the [audit findings](integrity-audit.md).
+Both LogicSAT binaries matched all 514 expected results. The earlier figure used the 410 checks meeting the criteria for all four tools. Rattle was faster than Rust in 408 of those checks, with a geometric mean speedup of 1.58×. The two local builds include fixes for case widths and signed parameters. The default two-state model still disagrees with RTL replay on LS-1278. See the [audit findings](integrity-audit.md).
 
 ### 分母和超时
 

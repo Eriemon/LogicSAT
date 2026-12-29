@@ -8,7 +8,7 @@ import statistics as stats
 from functools import lru_cache
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path(__file__).resolve().parents[2] / "results/rattle/case-context"
+ROOT = Path(__file__).resolve().parents[2] / "results/rattle/launch-balanced"
 TOOLS = ("EQY", "Yosys SAT", "LogicSAT-rust", "LogicSAT-rattle")
 
 
@@ -201,7 +201,7 @@ def main():
             spec = pairs[r["id"]]
             if r["top"] != spec["top"] or r["fault"] != (spec["expect"] == "counterexample") or r["flags"] != spec["argv"][5:]:
                 raise ValueError(r["id"])
-        measured_runs = 9 if r["public"] else 5
+        measured_runs = 31
         if r["measured_runs"] != measured_runs or r["timeout_s"] != (90 if r["public"] else 120):
             raise ValueError(("unexpected measurement protocol", r["id"]))
         for t in TOOLS:

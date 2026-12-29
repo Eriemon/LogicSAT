@@ -1,6 +1,6 @@
 # 四款工具的全组合测试
 
-[计时程序](../../../tests/benchmark/test_four_tools.py) 读取 [内联数据集](test_dataset_json.md)。先在项目环境准备 EQY 和 Yosys，再从仓库根执行 `taskset -c 0-11 python3 -B tests/benchmark/test_four_tools.py results/rattle/case-context/indexed 0 514`。完整运行分成公开检查和数据集组合设计两个群体。输出目录 results/rattle/case-context/inline-indexed 下每个任务一个结果，存在同名结果则拒绝覆盖。合并按三位下标排序的 job 文件即可得到 inline.jsonl。
+[计时程序](../../../tests/benchmark/test_four_tools.py) 读取 [内联数据集](test_dataset_json.md)。先在项目环境准备 EQY 和 Yosys，再从仓库根执行 `taskset -c 12-23 python3 -B tests/benchmark/test_four_tools.py results/rattle/launch-balanced/indexed 0 514`。完整运行分成公开检查和数据集组合设计两个群体。输出目录 results/rattle/launch-balanced/inline-indexed 下每个任务一个结果，存在同名结果则拒绝覆盖。合并按三位下标排序的 job 文件即可得到 inline.jsonl。
 
 `cases` 枚举四个公开顶层的正常与注错版本，再从 JSON 的原件中提取全部 506 对 kind 为 comb 的等价检查，核对唯一性、来源文件和选项。三条时序反例、归纳、映射、单文件及非等价任务使用各自的全清单测试。没有按性能或能否通过参考工具预筛选。
 
@@ -8,12 +8,16 @@
 
 `valid` 核对退出码和结论。EQY 须有状态文件，反例还须有基例模型。Yosys 反例须显示 trigger=1。LogicSAT 必须有唯一状态，反例还须报告第一帧等宽的不同输出。仅在清单开启严格 X 检查时允许 x 文字。原有固定输入重放另行保留。
 
-`measure` 在配置完成后启动私有进程会话，计至输出完全读回。公开上限 90 秒，数据集每次 120 秒。`stop_session` 停住主进程组，识别同一私有会话内由 EQY 另建的 make 进程组并回收，随后回收主组。只处理本次计时任务。如果一个工具在某项中首次超时或未通过验收，该工具在这项中的后续轮次停止，保留失败记录。其他工具照常执行，任何超时都不按时间上限计入平均值。
+## 计时与子进程
 
-`main` 将选定区间加入队列。worker 为每个工作线程分配一个固定 CPU，run 创建单次临时目录并保存结果，benchmark 对同一任务串行轮换工具。公开组一次预热后计九次，数据集一次预热后计五次。预热或正式轮次未通过都不计算该工具中位数，其他工具继续。保留每轮用时、程序哈希、退出码、CPU 和失败诊断。原始输入只临时展开。
+Linux 上使用 Python 3.10 或更新的项目环境，需支持 setsid、memfd_create 和 pidfd_open。每个案例在自己的临时目录运行。`measure` 创建匿名输出文件，`capture` 用 posix_spawnp 直接启动工具，标准输出和标准错误重定向到同一文件。自启动调用前到进程回收并读完输出为止计算 ms，包含建立进程、执行、等待、读取调度计数和输出。四款工具都采用同一方式。解析和检查输出在计时结束后进行。保留每次未通过的诊断末尾和退出码。
 
-## 120 秒全量对照
+pidfd 供 poll 阻塞等待退出，避免 Python 的定时轮询。超时后 `stop_session` 暂停主组，回收本次私有会话内 EQY 另建的进程组和主组。由 wait4 回收直接子进程。spawn_ms 和 exit_ms 均从启动前起算，cpu_ms 来自 wait4，含直接子进程及其回收的子孙进程。queue_ms 来自回收之前的 /proc/PID/schedstat，仅统计直接子进程可运行时的排队，读不到时留空。这些耗时可能重叠，不能相加。preemptions 为非主动切换次数。
 
-Rust 和 Rattle 均使用本地修复后的工作区构建，放在 results/rattle/case-context 下，分别命名为 logicsat-linux-x86_64-musl 和 indexed。旧 120 秒测试仍保留在 comparison-120s 下。新配置取消按顶层名或公开组选择处理步骤，因此前后耗时变化不能全部归因于代码。比较前核对两份可执行程序和 JSON 摘要。并发上限为 12 个固定逻辑 CPU，一对输入的四个工具在同一核上串行轮换。下标区间左闭右开，完整范围为 0 到 514，任何已有结果文件均不覆盖。
+## 调度与验收
 
-每条记录保留 measured_runs 和 timeout_s，前者为不含预热的计划正式轮数，后者是每次独立调用的秒数上限。公开检查的正式样本数为 9、时限为 90 秒，组合设计为 5 和 120 秒。每种工具均保留首个未通过的退出码、超时标志和诊断尾部。只有包括预热在内的全部轮次都通过才记录中位数。按编号收齐 514 个 job 文件后排序合并为 measurements/inline.jsonl，另在同目录保留两个 LogicSAT 在三组数据上的验收结果。
+`main` 先收集输入，再按 CPU 集合启动最多 12 个独立进程。`pin_worker` 从队列领取一个独占的工作进程编号对应的逻辑核，子进程继承其亲和性。共享主机上的其他程序仍可能占用该核。`run` 在工作进程内切换到独立案例目录，完成时恢复原目录。结果以独占创建方式写入，防止覆盖。
+
+`benchmark` 按案例序号及轮次轮换四工具的启动次序。同一案例串行运行，全部组统一预热 1 次，再正式计 31 次。公开检查单次上限 90 秒，数据集上限 120 秒。工具首次未通过即停止该工具在该项上的剩余轮次，完整保留失败，不把失败或超时伪装成中位数。其他工具继续完成。所有样本有效才对随后 31 个耗时取中位数。每项记录 CPU、二进制大小与摘要、测量计划和全部实际调用。
+
+Rust 和 Rattle 分别放入结果目录中的 logicsat-linux-x86_64-musl 和 indexed。按编号排序合并全部 514 个 job 文件为 measurements/inline.jsonl，另保存两版三组独立验收结果。历史 case-context 下的 5/9 次数据单独保留。

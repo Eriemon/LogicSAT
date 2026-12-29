@@ -90,7 +90,7 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
   <img src="assets/readme/benchmark.png" width="100%" alt="LogicSAT-rust and LogicSAT-rattle compared with Yosys SAT and EQY on 410 checks with valid results from all four tools.">
 </p>
 
-Pre-release Rust and Rattle builds for v1.2.0 matched the expected results for 506 combinational pairs and 8 public checks on the same Linux host. All four tools met the benchmark criteria on 410 checks. Rattle was faster than Rust on 408 of them, with a geometric mean speedup of **1.58×**. The figure shows the highest speedup in each category and aggregates all 410 checks. The remaining 104 checks timed out or failed validation. [Full results and methodology](docs/rattle/comparison.md) · [Width fixes and the LS-1278 replay discrepancy](docs/rattle/integrity-audit.md)
+Local Rust and Rattle builds matched all 506 combinational pairs and 8 public checks on the same Linux host. All four tools passed 410 checks. Each valid time is the median of 31 measured runs. Rattle was faster than Rust on 410 of those checks, with a geometric mean speedup of **2.37×**. The figure highlights the highest speedup per category. The other 104 checks timed out or failed reference validation. [Full results](docs/rattle/comparison.md) · [Optimizations and regressions](docs/rattle/spawn-latency.md) · [LS-1278 replay discrepancy](docs/rattle/integrity-audit.md)
 
 ## Commands and results
 

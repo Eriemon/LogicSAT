@@ -1,15 +1,15 @@
 """Measure the eight README checks and all combinational pairs in the dataset."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import itertools
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
-from queue import Empty, Queue
+import select
 import signal
 import statistics
-import subprocess
 import sys
 import time
 import tempfile
@@ -17,7 +17,7 @@ import tempfile
 from test_dataset_json import inputs
 
 ROOT = Path(__file__).resolve().parents[2]
-OUT = ROOT / "results/rattle/case-context"
+OUT = ROOT / "results/rattle/launch-balanced"
 RUST = OUT / "logicsat-linux-x86_64-musl"
 TOOLS = ("EQY", "Yosys SAT", "LogicSAT-rust", "LogicSAT-rattle")
 
@@ -88,10 +88,9 @@ def valid(which, rc, log, fault, work, strict_x):
             and any(len(a) == len(b) and a != b for a, b in outputs))
 
 
-def stop_session(proc):
+def stop_session(sid):
     # EQY starts make in a separate process group. Stop the whole private
     # session, including strategy workers, without targeting unrelated jobs.
-    sid = proc.pid
     try:
         os.killpg(sid, signal.SIGSTOP)
     except ProcessLookupError:
@@ -112,21 +111,96 @@ def stop_session(proc):
 def measure(which, args, folder, index, fault, limit):
     work = folder / f"eqy-{index}"
     cmd = [*args[:-1], "-d", work.name, args[-1]] if which == 0 else args
-    start = time.perf_counter_ns()
-    proc = subprocess.Popen(cmd, cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            start_new_session=True)
+    # A fresh anonymous output file prevents pipe backpressure and shared offsets.
+    fd = os.memfd_create("logicsat-measure")
     try:
-        output = proc.communicate(timeout=limit)[0]
-        timeout = False
-    except subprocess.TimeoutExpired:
-        stop_session(proc)
-        output = proc.communicate()[0]
-        timeout = True
+        return capture(which, cmd, work, fd, fault, limit)
+    finally:
+        os.close(fd)
+
+
+def capture(which, cmd, work, fd, fault, limit):
+    actions = [(os.POSIX_SPAWN_DUP2, fd, target) for target in (1, 2)]
+    start = time.perf_counter_ns()
+    pid = os.posix_spawnp(cmd[0], cmd, os.environ, file_actions=actions, setsid=True)
+    launched = time.perf_counter_ns()
+    try:
+        ref = os.pidfd_open(pid)
+        try:
+            poller = select.poll()
+            poller.register(ref, select.POLLIN)
+            timeout = not poller.poll(limit * 1000)
+            if timeout:
+                stop_session(pid)
+                poller.poll()
+        finally:
+            os.close(ref)
+        exited = time.perf_counter_ns()
+        # The process is a zombie until wait4. No other worker reaps it.
+        try:
+            queue_ms = int(Path(f"/proc/{pid}/schedstat").read_bytes().split()[1]) / 1e6
+        except (OSError, ValueError, IndexError):
+            queue_ms = None
+    except BaseException:
+        stop_session(pid)
+        raise
+    finally:
+        _, status, usage = os.wait4(pid, 0)
+    code = os.waitstatus_to_exitcode(status)
+    output = os.pread(fd, os.fstat(fd).st_size, 0)
     ms = (time.perf_counter_ns() - start) / 1e6
-    (folder / f"{index}-{which}.log").write_bytes(output)
-    ok = not timeout and valid(which, proc.returncode, output.decode(errors="replace"), fault, work, "-enable_undef" in args)
-    return dict(ms=ms, valid=ok, timeout=timeout, code=proc.returncode,
+    ok = not timeout and valid(which, code, output.decode(errors="replace"), fault, work, "-enable_undef" in cmd)
+    return dict(ms=ms, valid=ok, timeout=timeout, code=code, spawn_ms=(launched-start)/1e6,
+                exit_ms=(exited-start)/1e6, cpu_ms=(usage.ru_utime+usage.ru_stime)*1000,
+                queue_ms=queue_ms, preemptions=usage.ru_nivcsw,
                 diagnostic="" if ok else output[-400:].decode(errors="replace"))
+
+
+def pin_worker(slots):
+    os.sched_setaffinity(0, {slots.get()})
+
+
+def run(job):
+    pos, spec, binary, root, versions = job
+    result = root / f"job-{pos:03d}.json"
+    if result.exists():
+        raise FileExistsError(result)
+    with tempfile.TemporaryDirectory(prefix=f"check-{pos:03d}-", dir=root) as tmp:
+        folder = Path(tmp)
+        previous = Path.cwd()
+        os.chdir(folder)
+        try:
+            row = benchmark(pos, spec, binary, folder, versions)
+        finally:
+            os.chdir(previous)
+    with result.open("x") as output:
+        print(json.dumps(row), file=output)
+    print("> INFO: [timing]", row["id"], row["ms"], flush=True)
+
+
+def benchmark(pos, spec, binary, folder, versions):
+    key, top, fault, sources, public, flags = spec
+    for src, target in zip(sources, ("gold.sv", "gate.sv")):
+        (folder / target).write_bytes(src.read_bytes())
+    cmds = commands(folder, top, public and fault, binary, flags)
+    samples = {name: [] for name in TOOLS}
+    measured_runs = 31
+    limit = 90 if public else 120
+    # Discard exactly one warm-up and keep the full timed series.
+    for i in range(measured_runs + 1):
+        for j in range(4):
+            k = (i + j + pos) % 4
+            history = samples[TOOLS[k]]
+            if history and not history[-1]["valid"]:
+                continue
+            history.append(measure(k, cmds[k], folder, i, fault, limit))
+    times = {k: statistics.median(v["ms"] for v in vals[1:])
+             if len(vals) == measured_runs + 1 and all(v["valid"] for v in vals) else None
+             for k, vals in samples.items()}
+    row = dict(id=key, top=top, flags=flags, public=public, fault=fault, samples=samples, ms=times,
+               measured_runs=measured_runs, timeout_s=limit,
+               binaries=versions, cpu=sorted(os.sched_getaffinity(0)), index=pos)
+    return row
 
 
 def main():
@@ -135,61 +209,19 @@ def main():
     cpus = sorted(os.sched_getaffinity(0))
     if not 1 <= len(cpus) <= 12:
         raise ValueError("pin the runner to 1–12 logical CPUs")
-    root = OUT / ("inline-" + binary.name)
+    root = OUT.resolve() / ("inline-" + binary.name)
     root.mkdir(parents=True, exist_ok=True)
     versions = {p.name: [p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()]
                 for p in (RUST, binary)}
-    jobs = Queue()
-    for i, spec in enumerate(cases()):
-        if start <= i < stop:
-            jobs.put((i, spec))
-
-    def run(pos, spec):
-        result = root / f"job-{pos:03d}.json"
-        if result.exists():
-            raise FileExistsError(result)
-        with tempfile.TemporaryDirectory(prefix=f"check-{pos:03d}-", dir=root) as tmp:
-            row = benchmark(pos, spec, Path(tmp))
-        result.write_text(json.dumps(row) + "\n")
-        print("> INFO: [timing]", row["id"], row["ms"], flush=True)
-
-    def benchmark(pos, spec, folder):
-        key, top, fault, sources, public, flags = spec
-        for src, target in zip(sources, ("gold.sv", "gate.sv")):
-            (folder / target).write_bytes(src.read_bytes())
-        cmds = commands(folder, top, public and fault, binary, flags)
-        samples = {name: [] for name in TOOLS}
-        measured_runs = 9 if public else 5
-        limit = 90 if public else 120
-        # Discard exactly one warm-up and keep the full timed series.
-        for i in range(measured_runs + 1):
-            for j in range(4):
-                k = (i + j + pos) % 4
-                history = samples[TOOLS[k]]
-                if history and not history[-1]["valid"]:
-                    continue
-                history.append(measure(k, cmds[k], folder, i, fault, limit))
-        times = {k: statistics.median(v["ms"] for v in vals[1:])
-                 if len(vals) == measured_runs + 1 and all(v["valid"] for v in vals) else None
-                 for k, vals in samples.items()}
-        row = dict(id=key, top=top, flags=flags, public=public, fault=fault, samples=samples, ms=times,
-                   measured_runs=measured_runs, timeout_s=limit,
-                   binaries=versions, cpu=sorted(os.sched_getaffinity(0)), index=pos)
-        return row
-
-    def worker(cpu):
-        # On Linux PID zero selects the calling thread. Each child inherits
-        # that thread's affinity and all four tools for the pair run serially.
-        os.sched_setaffinity(0, {cpu})
-        while True:
-            try:
-                pos, spec = jobs.get_nowait()
-            except Empty:
-                return
-            run(pos, spec)
-
-    with ThreadPoolExecutor(len(cpus)) as pool:
-        list(pool.map(worker, cpus))
+    jobs = [(i, spec, binary, root, versions)
+            for i, spec in enumerate(cases()) if start <= i < stop]
+    ctx = multiprocessing.get_context("fork")
+    slots = ctx.SimpleQueue()
+    for cpu in cpus:
+        slots.put(cpu)
+    with ProcessPoolExecutor(len(cpus), mp_context=ctx, initializer=pin_worker,
+                             initargs=(slots,)) as pool:
+        list(pool.map(run, jobs))
 
 
 if __name__ == "__main__":

@@ -361,8 +361,23 @@ fn varname(name: &str, i: isize) -> String {
     format!("{name}[{i}]")
 }
 
+// Avoid materializing an address word for an ordinary decimal index or a
+// fully defined integer counter. Other widths and expressions need context.
+fn plain_index(e: &Expr, s: &State) -> Option<usize> {
+    let Expr::Id(id) = e else { return None };
+    if id.as_bytes().first()?.is_ascii_digit() {
+        return id.parse::<usize>().ok().filter(|&v| v <= i32::MAX as usize);
+    }
+    if id.starts_with(['$', '\'', '"']) { return None; }
+    let word = s.vars.get(id)?;
+    if word.len() != 32 || s.widths.get(id) != Some(&32) { return None; }
+    let value = integer(word)?;
+    (value <= i32::MAX as u128).then_some(value as usize)
+}
+
 impl<'a, 'b> Eval<'a, 'b> {
     fn index(&self, e: &Expr, s: &State) -> Res<usize> {
+        if let Some(i) = plain_index(e, s) { return Ok(i); }
         let v = self.eval(e, s, 0)?;
         integer(&v)
             .and_then(|v| v.try_into().ok())
@@ -370,6 +385,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     fn bound(&self, e: &Expr, s: &State) -> Res<isize> {
+        if let Some(i) = plain_index(e, s) { return Ok(i as isize); }
         let w = self.eval(e, s, 0)?;
         let v = integer(&w).ok_or("non-constant bound")?;
         if w.len() == 32 {
@@ -973,6 +989,19 @@ impl<'a, 'b> Eval<'a, 'b> {
                         }
                     }
                 }
+                if let (Expr::Id(id), None) = (&**base, r) {
+                    if !s.arrays.contains_key(id) && !s.offsets.contains_key(id) {
+                        if let (Some(k), Some(word)) = (plain_index(index, s), s.vars.get(id)) {
+                            if let Some(&bit) = word.get(k) {
+                                return extend(if k == 0 && word.len() > 1 {
+                                    f.low(word, 1)
+                                } else {
+                                    vec![bit]
+                                });
+                            }
+                        }
+                    }
+                }
                 let (addr, below) = self.position(base, index, r, s, natural)?;
                 if let Expr::Id(id) = &**base {
                     if let Some(&(lo, hi)) = s.arrays.get(id) {
@@ -1052,20 +1081,20 @@ impl<'a, 'b> Eval<'a, 'b> {
                         return extend(acc);
                     }
                 }
-                let mut bits = if let Expr::Id(name) = &**base {
-                    if let Some(word) = s.vars.get(name) {
-                        word.clone()
-                    } else {
-                        self.eval(base, s, 0)?
-                    }
-                } else {
-                    self.eval(base, s, 0)?
+                // Static slices need only the selected lanes. A dynamic
+                // shift takes ownership below, after the index is classified.
+                let bits = match &**base {
+                    Expr::Id(name) => match s.vars.get(name) {
+                        Some(word) => std::borrow::Cow::Borrowed(word),
+                        None => std::borrow::Cow::Owned(self.eval(base, s, 0)?),
+                    },
+                    _ => std::borrow::Cow::Owned(self.eval(base, s, 0)?),
                 };
                 if let Some(n) = integer(&addr) {
                     let i = usize::try_from(n).map_err(|_| "index overflow")?;
                     if below > 0 {
                         let mut word = f.unknowns(below);
-                        word.extend(bits.into_iter().take(natural - below));
+                        word.extend(bits.iter().take(natural - below).copied());
                         word.resize_with(natural, || f.unknown());
                         word
                     } else if natural > bits.len().saturating_sub(i) {
@@ -1081,6 +1110,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     if bits.iter().any(|b| b.one == 0) {
                         return Err("undriven slice".into());
                     }
+                    let mut bits = bits.into_owned();
                     let take = (usize::BITS - bits.len().leading_zeros()) as usize;
                     for (j, &c) in addr.iter().take(take).enumerate() {
                         let mut shifted = bits.clone();
@@ -1938,6 +1968,16 @@ impl<'a, 'b> Eval<'a, 'b> {
                         return Ok(());
                     }
                     self.execute(body, s, clocked)?;
+                    if let (32, Expr::Binary(op, left, right)) = (size, step) {
+                        if op == "+" {
+                            if let (Some(x), Some(y)) = (plain_index(left, s), plain_index(right, s)) {
+                                if let Some(v) = x.checked_add(y).filter(|&i| i <= i32::MAX as usize) {
+                                    s.vars.insert(id.clone(), number(v as u128, size));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let value = self.eval(step, s, size)?;
                     s.vars.insert(id.clone(), fit(value, size));
                 }

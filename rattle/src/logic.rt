@@ -246,6 +246,24 @@ impl Graph {
             let b = bit ^ sub as u32;
             let p = self.xor(a, b);
             sum.push(self.xor(p, c));
+            // A subtraction carry is the complement of the outgoing borrow.
+            // Reuse a generate term already built by either circuit. Otherwise
+            // keep the propagate XOR shared with the difference bit.
+            if sub {
+                if sum.len() == x.len() { break; }
+                let inv = a ^ 1;
+                let generate = if self.unique.is_empty() {
+                    0
+                } else {
+                    self.unique[self.slot((1, inv.min(bit), inv.max(bit)))]
+                };
+                if generate != 0 {
+                    let propagate = self.or(inv, bit);
+                    let through = self.and(propagate, c ^ 1);
+                    c = self.or(generate * 2, through) ^ 1;
+                    continue;
+                }
+            }
             // When p is false both inputs agree. Canonicalize their
             // representative so a+b and b+a reuse the same carry chain.
             c = self.mux(p, c, a.min(b));

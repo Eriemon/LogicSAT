@@ -204,6 +204,25 @@ def arithmetic_paths(tmp):
     """Check the fast and general routes on the same functions and loop limits."""
     a, b = tmp / "left.sv", tmp / "right.sv"
     cmd = ["equiv", "m", str(a), "--", str(b), "-verify"]
+    # Compare every output bit against modular two's-complement addition.
+    # Omitting the increment must fail, including for a one-bit word.
+    for width in (1, 3, 7, 13, 24, 33, 65):
+        header = f"module m(input [{width-1}:0] x,z, output [{width-1}:0] y); "
+        a.write_text(header + "assign y=x-z; endmodule")
+        for delta in (1, 0):
+            b.write_text(header + f"assign y=x+(~z)+{width}'d{delta}; endmodule")
+            for tool in (RUST, RATTLE):
+                execute(tool, cmd, ["EQUIVALENT" if delta else "COUNTEREXAMPLE"], 1-delta)
+
+    # The index sequence is constant but only the even bits are copied.
+    header = "module m(input [9:0] x, output reg [9:0] y); "
+    a.write_text(header + "integer j; always @* begin y=0; "
+                 "for(j=0;j<10;j=j+2) y[j]=x[j]; end endmodule")
+    for mask in (341, 85):
+        b.write_text(header + f"always @* y=x & 10'd{mask}; endmodule")
+        for tool in (RUST, RATTLE):
+            execute(tool, cmd, ["EQUIVALENT" if mask == 341 else "COUNTEREXAMPLE"], int(mask != 341))
+
     header = "module m(input [31:0] a,output reg [5:0] y);"
     a.write_text(header + "integer j; always @* begin y=0; "
                  "for(j=0;j<32;j=j+1) y=y+a[j]; end endmodule")
