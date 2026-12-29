@@ -18,7 +18,7 @@ mod histogram;
 mod induction;
 mod logic;
 mod netlist;
-mod profile;
+pub(crate) mod profile;
 mod proof;
 mod refinement;
 mod rtl;
@@ -102,8 +102,14 @@ fn execute(args: Vec<String>) -> Res<bool> {
             "sat" | "drup" | "drat" | "lrat" | "derive"
         )
     {
-        let text = fs::read_to_string(&args[1]).map_err(|e| e.to_string())?;
-        let (n, db) = sat::parse(&text)?;
+        let text = {
+            let _read = profile::start(profile::Stage::Read);
+            fs::read_to_string(&args[1]).map_err(|e| e.to_string())?
+        };
+        let (n, db) = {
+            let _parse = profile::start(profile::Stage::Parse);
+            sat::parse(&text)?
+        };
         if args[0] != "sat" {
             return verify(&args[0], n, db);
         }
@@ -134,7 +140,7 @@ fn execute(args: Vec<String>) -> Res<bool> {
                 && plan.left.len() == 1 && plan.right.len() == 1
                 && plan.left[0] == args[2] && plan.right[0] == args[4]
                 && [2, 4].iter().all(|&i| !args[i].starts_with(['-', '+']))
-                && plan.deadline.is_some() && !profile::enabled()
+                && plan.deadline.is_some() && std::env::var("LOGICSAT_PROFILE").as_deref() != Ok("1")
             {
                 let read = |path: &str| -> Res<String> {
                     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
@@ -543,11 +549,7 @@ fn evaluate(p: &mut equiv::Plan, sources: Option<(&str, &str)>) -> Res<bool> {
 
 pub fn run(args: Vec<String>) -> i32 {
     let eqy = args.first().is_some_and(|a| a == "eqy");
-    let result = {
-        let _span = profile::start(profile::Stage::Dispatch);
-        execute(args)
-    };
-    profile::report();
+    let result = execute(args);
     match result {
         Ok(true) => 0,
         Ok(false) => if eqy { 2 } else { 1 },

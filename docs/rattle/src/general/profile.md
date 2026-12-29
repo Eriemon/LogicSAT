@@ -48,4 +48,6 @@
 
 ## 开关复用
 
-`enabled` 在首次请求时通过 OnceLock 取得 LOGICSAT_PROFILE 是否精确为 1。阶段的 `start` 及通用等价入口对限时尝试的判定复用该值。命令行快速入口在进入通用引擎之前仍可单独判断环境，避免普通快速命令为计时初始化共享状态。
+enabled 在首次 start 时用 OnceLock 读取 LOGICSAT_PROFILE。1 与 stages 均开启计时。主入口与带时限快速尝试仅在值为 1 时强制选择原有通用诊断路径。
+
+LOGICSAT_PROFILE=stages 启用与日常命令一致的分派。startup 记录 main 内的参数收集，read 为 RTL 和 DIMACS 主文件读取。原有分阶段记录仍为线程内排除嵌套的累计时间。另行输出 [process] main_ns，起点为进入 main，终点为准备生成报告之前，不含进程创建、加载器、诊断报告输出或回收。主线程墙钟不能与跨线程累计时间相加。旧值 1 仍保留原通用诊断模式。

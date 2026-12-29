@@ -77,6 +77,7 @@ struct Graph {
     weights: HashMap<Word, Columns>,
     differences: HashMap<Word, (Word, Word)>,
     quotients: HashMap<(Word, u128), Word>,
+    last_division: Option<(Word, Word, Word, Word)>,
     observed: Vec<Vec<Lit>>,
     // Exact equations for compressor outputs, in construction order.
     adders: Vec<(Lit, Lit, [Lit; 3])>,
@@ -259,33 +260,34 @@ impl Logic {
         if c == ZERO {
             return b.to_vec();
         }
-        a.iter()
-            .zip(b)
-            .map(|(&x, &y)| {
-                let one = self.select(c, x.one, y.one);
-                if x.known() && y.known() && c.known() {
-                    Bit::bool(one)
-                } else {
-                    let bit = Bit {
-                        one,
-                        zero: self.select(c, x.zero, y.zero),
-                    };
-                    // EQY wildcard mode keeps the original rails for matching
-                    // independent free bits on the implementation side.
-                    if self.undef && !self.gold_x && c.known() && !bit.known() && bit != X {
-                        let valid = self.select(c, self.defined(x), self.defined(y));
-                        if valid == T {
-                            return Bit::bool(one);
-                        }
-                        if valid == F {
-                            return X;
-                        }
-                        self.data.borrow_mut().valid.insert(bit, valid);
-                    }
-                    bit
+        a.iter().zip(b).map(|(&x, &y)| self.mux_bit(c, x, y)).collect()
+    }
+    #[inline]
+    pub fn mux_bit(&self, c: Bit, x: Bit, y: Bit) -> Bit {
+        if c == ONE { return x; }
+        if c == ZERO { return y; }
+        let one = self.select(c, x.one, y.one);
+        if x.known() && y.known() && c.known() {
+            Bit::bool(one)
+        } else {
+            let bit = Bit {
+                one,
+                zero: self.select(c, x.zero, y.zero),
+            };
+            // EQY wildcard mode keeps the original rails for matching
+            // independent free bits on the implementation side.
+            if self.undef && !self.gold_x && c.known() && !bit.known() && bit != X {
+                let valid = self.select(c, self.defined(x), self.defined(y));
+                if valid == T {
+                    return Bit::bool(one);
                 }
-            })
-            .collect()
+                if valid == F {
+                    return X;
+                }
+                self.data.borrow_mut().valid.insert(bit, valid);
+            }
+            bit
+        }
     }
     pub fn bit(&self, op: &str, a: Bit, b: Bit) -> Bit {
         match op {
@@ -473,8 +475,7 @@ impl Logic {
                             })
                             .is_some_and(|v| v < (1u128 << len)))
                 {
-                    let mut result = cols.clone();
-                    result.truncate(width);
+                    let mut result = cols[..width.min(cols.len())].to_vec();
                     for t in a.iter().take(width).skip(len) {
                         result.push(vec![t.one]);
                     }
@@ -580,27 +581,25 @@ impl Logic {
         if result.len() > 128 || !result.iter().all(|v| v.known()) {
             return result;
         }
-        let mut terms = vec![vec![]; result.len()];
-        let mut offset = 0;
+        let mut terms = Vec::with_capacity(result.len());
         for word in words {
-            let width = result.len() - offset;
-            for (i, col) in self.columns(&word, width).into_iter().enumerate() {
-                terms[offset + i].extend(col);
-            }
-            offset += word.len();
+            // Preserve the wider lookup: truncated decompositions must not
+            // be lifted without proving that a carry cannot have been lost.
+            let width = result.len() - terms.len();
+            terms.extend(self.columns(&word, width).into_iter().take(word.len()));
         }
-        self.remember(&result, &terms);
+        self.remember(&result, terms);
         result
     }
 
-    fn remember(&self, out: &Word, terms: &Columns) {
+    fn remember(&self, out: &Word, terms: Columns) {
         if terms.iter().map(Vec::len).sum::<usize>() <= 8192 && out.iter().any(|b| b.one.abs() > 1)
         {
             let mut d = self.data.borrow_mut();
             if d.weights.len() < 32768 {
                 d.weights
                     .entry(out.clone())
-                    .or_insert_with(|| terms.clone());
+                    .or_insert(terms);
             }
         }
     }
@@ -609,7 +608,7 @@ impl Logic {
         let result = a[..w].to_vec();
         if a.iter().all(|b| b.known()) {
             let terms = self.columns(a, w);
-            self.remember(&result, &terms);
+            self.remember(&result, terms);
         }
         result
     }
@@ -619,27 +618,33 @@ impl Logic {
         // Equal addends carry into the next weight. This also normalizes
         // constant-multiply chains modulo the retained output width.
         for index in 0..terms.len() {
-            let mut col = std::mem::take(&mut terms[index]);
+            let (done, higher) = terms.split_at_mut(index + 1);
+            let col = &mut done[index];
             col.sort_unstable();
             let mut i = 0;
+            let mut kept = 0;
             while i < col.len() {
                 if i + 1 < col.len() && col[i] == col[i + 1] {
-                    if index + 1 < terms.len() {
-                        terms[index + 1].push(col[i]);
+                    if let Some(next) = higher.first_mut() {
+                        next.push(col[i]);
                     }
                     i += 2;
                 } else {
-                    terms[index].push(col[i]);
+                    col[kept] = col[i];
+                    kept += 1;
                     i += 1;
                 }
             }
+            col.truncate(kept);
         }
-        let mut carry = vec![];
+        let mut carry = Vec::new();
+        let mut work = Vec::new();
         let mut out = Vec::with_capacity(terms.len());
         for col in &mut terms {
             col.retain(|&l| l != F);
             col.sort_unstable();
-            let mut work = std::mem::take(&mut carry);
+            // The previous column drained work, including its final sum bit.
+            std::mem::swap(&mut work, &mut carry);
             work.extend_from_slice(col);
             work.sort_unstable();
             while work.len() >= 2 {
@@ -659,13 +664,13 @@ impl Logic {
             }
             out.push(Bit::bool(work.pop().unwrap_or(F)));
         }
-        self.remember(&out, &terms);
+        self.remember(&out, terms);
         out
     }
 
     fn minus(&self, a: &[Bit], b: &[Bit]) -> (Word, Lit) {
         let mut carry = T;
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(a.len());
         for (x, y) in a.iter().zip(b) {
             let u = x.one;
             let v = -y.one;
@@ -1006,22 +1011,37 @@ impl Logic {
                 vec![Bit::bool(if op.len() == 1 { -ge } else { ge })]
             }
             "/" | "%" => {
-                let mut divisor = b.clone();
-                divisor.push(ZERO);
-                let mut r = vec![ZERO; w + 1];
-                let mut q = vec![ZERO; w];
-                for i in (0..w).rev() {
-                    r.rotate_right(1);
-                    r[0] = a[i];
-                    let (sub, ge) = self.minus(&r, &divisor);
-                    q[i] = Bit::bool(ge);
-                    r = self.mux(q[i], &sub, &r);
-                    self.observe(&r);
-                }
-                r.pop();
+                // Division and remainder use the same restoring network.
+                // Cache raw rails only. The zero-divisor arm below must still
+                // allocate fresh unknowns when the active semantics require it.
+                let previous = self.data.borrow().last_division.as_ref()
+                    .filter(|(x, y, _, _)| x == &a && y == &b)
+                    .map(|(_, _, q, r)| if op == "/" { q.clone() } else { r.clone() });
+                let value = if let Some(word) = previous {
+                    word
+                } else {
+                    let mut divisor = b.clone();
+                    divisor.push(ZERO);
+                    let mut r = vec![ZERO; w + 1];
+                    let mut q = vec![ZERO; w];
+                    for i in (0..w).rev() {
+                        r.rotate_right(1);
+                        r[0] = a[i];
+                        let (sub, ge) = self.minus(&r, &divisor);
+                        q[i] = Bit::bool(ge);
+                        r = self.mux(q[i], &sub, &r);
+                        self.observe(&r);
+                    }
+                    r.pop();
+                    if known == T {
+                        self.data.borrow_mut().last_division =
+                            Some((a.clone(), b.clone(), q.clone(), r.clone()));
+                    }
+                    if op == "/" { q } else { r }
+                };
                 return self.mux(
                     Bit::bool(self.and(known, self.truth(&b).one)),
-                    if op == "/" { &q } else { &r },
+                    &value,
                     &self.division_by_zero(op, &a),
                 );
             }

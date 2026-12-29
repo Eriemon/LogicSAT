@@ -358,6 +358,7 @@ impl Graph {
 
     // A sample can only establish a difference. Equality needs an exact zero root.
     pub fn witness(&self, root: u32) -> Result<Option<Vec<u64>>, String> {
+        let _solve = crate::general::profile::start(crate::general::profile::Stage::Search);
         if root == 0 { return Ok(None); }
         if self.defer_sums { return Err("deferred sums require concrete replay".into()); }
         if self.inputs <= EXHAUSTIVE_INPUTS {

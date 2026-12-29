@@ -104,8 +104,14 @@ fn execute(args: Vec<String>) -> Res<bool> {
             "sat" | "drup" | "drat" | "lrat" | "derive"
         )
     {
-        let text = fs::read_to_string(&args[1]).map_err(|e| e.to_string())?;
-        let (n, db) = sat::parse(&text)?;
+        let text = {
+            let _read = profile::start(profile::Stage::Read);
+            fs::read_to_string(&args[1]).map_err(|e| e.to_string())?
+        };
+        let (n, db) = {
+            let _parse = profile::start(profile::Stage::Parse);
+            sat::parse(&text)?
+        };
         if args[0] != "sat" {
             return verify(&args[0], n, db);
         }
@@ -510,13 +516,16 @@ fn evaluate(mut p: equiv::Plan) -> Res<bool> {
 }
 
 fn main() -> ExitCode {
+    let begin = std::time::Instant::now();
+    let startup = profile::start(profile::Stage::Startup);
     let args: Vec<_> = env::args().skip(1).collect();
+    drop(startup);
     let eqy = args.first().is_some_and(|a| a == "eqy");
     let result = {
         let _span = profile::start(profile::Stage::Dispatch);
         execute(args)
     };
-    profile::report();
+    profile::report(begin);
     match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(if eqy { 2 } else { 1 }),

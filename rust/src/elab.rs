@@ -1620,8 +1620,8 @@ impl<'a, 'b> Eval<'a, 'b> {
                     let map = if later { &mut s.pending } else { &mut s.vars };
                     let data = map.get_mut(&varname(id, row)).ok_or("undriven array row")?;
                     for &(dst, value, enabled) in &lanes {
-                        let mask = f.mux(hit, &[enabled], &[ZERO])[0];
-                        data[dst] = f.mux(mask, &[value], &[data[dst]])[0];
+                        let mask = f.mux_bit(hit, enabled, ZERO);
+                        data[dst] = f.mux_bit(mask, value, data[dst]);
                     }
                 }
                 return Ok(());
@@ -1675,7 +1675,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                         }
                         let hit = f.binary("==", addr.clone(), number(i as u128, addr.len()))[0];
                         for (j, bit) in bits.iter().take(bound - i).enumerate() {
-                            word[i + j] = f.mux(hit, &[*bit], &[word[i + j]])[0];
+                            word[i + j] = f.mux_bit(hit, *bit, word[i + j]);
                         }
                     }
                     return Ok(());
@@ -1846,7 +1846,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                                 } else if l.one == 0 || r.one == 0 {
                                     Bit { one: 0, zero: 0 }
                                 } else {
-                                    f.mux(mask, &[l], &[r])[0]
+                                    f.mux_bit(mask, l, r)
                                 });
                             }
                             f.observe(&joined);

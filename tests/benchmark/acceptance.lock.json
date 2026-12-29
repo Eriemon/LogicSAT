@@ -1,0 +1,357 @@
+{
+  "baseline": "a35d845eb7591a25165303617cb01d65f1f3ffcb",
+  "frozen": {
+    "tests/benchmark/test_four_tools.py": "9009c8691339c0b193a9b2e73ecc5a1548cba2c1fe912e2578e2310e8155ced2",
+    "tests/benchmark/plot_comparison.py": "13028b42e08762291b486a878a31977f3ca45695271772811cd6191a63dc1a7c",
+    "tests/benchmark/test_dataset_json.py": "7e77de85234232757f484235db5fe39f74ff7292efc9abd489835131fd05738b",
+    "tests/benchmark/test_integrity.py": "51e908fb55c731b07c00222efd753b448bce711865e39d85f80da836ebca525f",
+    "tests/complex_rtl/test_gold.sv": "c2b6aba882b0e5f683246c859549e46b9146fee32c983fc40c3ef2550bdd26f2",
+    "tests/complex_rtl/test_gate.sv": "e999df1bb19c901a94e81e571b7a0c960618a7647fe7bf6a3016aee70aea1674",
+    "dataset/logicsat-dataset.json": "bfca394b2bd030446b5e1bd1f42cde31d400905b4faa4b68b7a0f4e9b3190b24"
+  },
+  "sources": [
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "LICENSE",
+      "blob": "ab602974d200aa6849e6ad8220951ef9a78d9f08",
+      "sha256": "83e4dd21429a91fb7cea67a476032a9641425e5355df2e0f589a738b6ec9fd2c"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "arithmetic/adder.v",
+      "blob": "1b62ea78730c161f30be8c3702b628efb7338005",
+      "sha256": "f72c822735b73eddb017c4ed2483c91afda3facda61a00776e7580062c184deb"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "arithmetic/bar.v",
+      "blob": "78cf5376f9ffa3aa7925f85944fe24259c525833",
+      "sha256": "4e791833d89833dc8cd6ebe81eb63b4cfa64df8dbb231bd9ace09d0159d2bc11"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "arithmetic/max.v",
+      "blob": "af0d378a067ede754b2fd5d0ce9bcccdc0232036",
+      "sha256": "67066e0f3bacb7f38f00d88f982495fc1cad88b6b3a940cd832afd3da13f480e"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "random_control/cavlc.v",
+      "blob": "3cc6714601ee1db94e69139083a2b12a3c0349b1",
+      "sha256": "c4296d85a3b7c9f119c2692c2bcd1a791727bc6521cb4828ef4682b286211f93"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "random_control/ctrl.v",
+      "blob": "124ef6c64d521e83e91d3aa101649949b52c45e5",
+      "sha256": "260bec9f6e3e9afac87aa31fc99624d36a115a09371c874eebdff4e4754eccae"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "random_control/dec.v",
+      "blob": "0323ec7241a4e84d29a5cc359c6db3cdc1d6fb6b",
+      "sha256": "88dada3c1291b404ac3e9ba622dd53892c02120ae359a83df782ee9d0751bdf0"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "random_control/i2c.v",
+      "blob": "4570cc8c7f59416cd600a1f5923ffe9988e245d2",
+      "sha256": "4bf3c3de5441e8f90aa485d9cd7e7f62cd60f06a17959249c4a69abdafbefce9"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "random_control/int2float.v",
+      "blob": "20921074e4e6b36ad9765ab7a3b086311b802cd3",
+      "sha256": "0e150d1dba8628b42f44206f74a4d45138da50e7e4f4c384b4530ff5f1ec5151"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "random_control/priority.v",
+      "blob": "26a2454335cfe2d5432a8b2c59268c96b14c796f",
+      "sha256": "2b29f270d3f6db4cbf6307cb29d1a1192c82dd9ea08d9a8c7f8d02ef469b32f5"
+    },
+    {
+      "repository": "lsils/benchmarks",
+      "commit": "82d8cc6910419298e713a46644ed59fd3df53038",
+      "path": "random_control/router.v",
+      "blob": "ddb1b213faa3fa68854a2d4c5888f20c8d3e6028",
+      "sha256": "a1f59949ea3077a2e04a75a5c7379a5936e6290703be642ae38b09b11871fa35"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "LICENSE",
+      "blob": "0776bd363d58ee93d589f2ebe2f9dc7f0e8b30db",
+      "sha256": "c0c3f6fadfd2459a333d6f8e24029902f2860b91a8f29e9bf3fec6cdc23bba0f"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 1 – Introduction to Xilinx/half_adder.v",
+      "blob": "04ae5ad205c66587b00a4200febfeb38052d19db",
+      "sha256": "0e83ac24eb644cab23e6cc448f0afd987cd51381a7ee8216382e254cc16cb1af"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 2 – Combinational Logic/dec_4_to_16/dec_4_to_16.v",
+      "blob": "6baa2bc911eb4b2bee0ece77bd97f4cf33555e97",
+      "sha256": "e03fd68f936a64f3f4a9d824f80ab6f89d80f3576c0a4fe3c35f73b1744443fd"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 2 – Combinational Logic/four_bit_look_ahead_adder/four_bit_adder_EC.v",
+      "blob": "2f66751f000ec8a63e0da7befb5c9efdf05821b9",
+      "sha256": "1c3357866c4d908ab65bd8e75211136717f1607d42574ba0d236c2c785ae5578"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 2 – Combinational Logic/four_bit_ripple_adder/four_bit_adder.v",
+      "blob": "8440965b6f6ae341cedb84dfa1b3eaf683147984",
+      "sha256": "910a595a202e1c5a8240d099b982ad36ee728b7eb2857e0c2a7fa0ba053ee48d"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 2 – Combinational Logic/full_adder/full_adder.v",
+      "blob": "e3544652360ebfd92ff9685f888b1725d8ffeb4c",
+      "sha256": "e72e4aab6d6cd103ee9f2d6e866ea59a9db0e20c6802dac00fbcc097b2da5662"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 2 – Combinational Logic/mux_four_to_one/mux_four_to_one.v",
+      "blob": "735fe0f86e040da1dd996441a88ec154d34a7708",
+      "sha256": "2c413606c7f969aad0a43616f75722a128dafc5c9e2a659dadc0e2e8c95a2e0d"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 2 – Combinational Logic/priority_encoder/priority_encoder.v",
+      "blob": "c2fba5b9133e04cbb1cd7fd913bc2204286d74f5",
+      "sha256": "f081f60a3d9b173eb3b00a5f0301793043d153a6f02b460105d9ff690581680e"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 2 – Combinational Logic/three_bit_comparator/three_bit_comparator.v",
+      "blob": "aee62ec8f7c38081d7d9c9f944fe4bc5d7620b06",
+      "sha256": "2eed7a55416517731d05aa5c12188af89b790130805e7a25319d8e288a4e449c"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 4 - 64-Bit Adder/behavioral_adder_64/behavioral_full_adder_64.v",
+      "blob": "38e4a640576a4c788beb4e06a3e52784c19665f4",
+      "sha256": "cf319c4667ef0ffe36fc3f18136ef44ef939e6cf72d5dff6f9a0db1602c4daeb"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 4 - 64-Bit Adder/look_ahead_adder_64/look_ahead_adder_64.v",
+      "blob": "edc25cc5dc5b708e6b1a2408d926c7c80ae6b47c",
+      "sha256": "fdc8602f35c6ab191fb25c585346449cd88f74922ac47464b5e15874683c24e2"
+    },
+    {
+      "repository": "nxbyte/Verilog-Projects",
+      "commit": "139f5c67c372408084d14e8740dc8f77c5bc7213",
+      "path": "Project 4 - 64-Bit Adder/ripple_adder_64/ripple_adder_64.v",
+      "blob": "dacedd06d4cc78b48efcec72ae82ac3dfe9ccbc8",
+      "sha256": "87009e0b06a9c1ab615717664d2fba7d7f8a78be035f36de9ab597f88cab76e4"
+    },
+    {
+      "repository": "olofk/serv",
+      "commit": "f200eb2ed7b69ac1c6b8eddd47654522aeee5ce8",
+      "path": "LICENSE",
+      "blob": "8572ea025a826ea952e317ea505e2c76f18ec221",
+      "sha256": "d9a1bd691f04280a8369a4aa69b6be20c0e2ee6d164a17ad8a8ef49da8ea0ea9"
+    },
+    {
+      "repository": "olofk/serv",
+      "commit": "f200eb2ed7b69ac1c6b8eddd47654522aeee5ce8",
+      "path": "rtl/serv_alu.v",
+      "blob": "5dad42ef288470b6496e688406ae390b84548bef",
+      "sha256": "2e0c31b5b992618e514083aacf10cb38c2229b68b3b1e93d6663104f32143332"
+    },
+    {
+      "repository": "olofk/serv",
+      "commit": "f200eb2ed7b69ac1c6b8eddd47654522aeee5ce8",
+      "path": "rtl/serv_immdec.v",
+      "blob": "e31cbb3f771bfac1dedeb0a29266179034785cba",
+      "sha256": "80ec5a265194eb40f3413742fc9da0a23ed78f8bdf5add3e58b45fa1850b2bd5"
+    },
+    {
+      "repository": "olofk/serv",
+      "commit": "f200eb2ed7b69ac1c6b8eddd47654522aeee5ce8",
+      "path": "rtl/serv_mem_if.v",
+      "blob": "52c092384f06450ba636d4893bf5db95043e3435",
+      "sha256": "a4fbd74579447710ed43e81dd80b4ea9415da0a3425a447f29446f9bd7a9aa6f"
+    },
+    {
+      "repository": "olofk/serv",
+      "commit": "f200eb2ed7b69ac1c6b8eddd47654522aeee5ce8",
+      "path": "rtl/serv_rf_if.v",
+      "blob": "ee291d5d2ec914b230903b63b5a68f83f1c26c63",
+      "sha256": "63fd0d2ec2f89201b20690c467ebbcae964a85b4570254a95154f832cf0dcb2e"
+    },
+    {
+      "repository": "alexforencich/verilog-axis",
+      "commit": "48ff7a7e2ef782cf778d47910cf85835c64b1bce",
+      "path": "COPYING",
+      "blob": "dc298464e7aade999ebfa48632f6af2779439bcb",
+      "sha256": "8ea57f95365e9b16a5b516f422b71269183a1ae53bab5878ae6d69039e58fe77"
+    },
+    {
+      "repository": "alexforencich/verilog-axis",
+      "commit": "48ff7a7e2ef782cf778d47910cf85835c64b1bce",
+      "path": "rtl/priority_encoder.v",
+      "blob": "cf82512ba84c43cfddc7728782493241b563b8f3",
+      "sha256": "df28220d95b47df349a72803a9751aad331eb8e1435416e8686d00572a974dd5"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "COPYING",
+      "blob": "a3ca45b42e35a5d026ab7cab9b80fa34a3a089ca",
+      "sha256": "6998b5724d4cb3f459d1c12b6bd0cdbfa9c949ef14d0fb6d7d97d97404e5b5f3"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "docs/source/code_examples/extensions/absval_ref.v",
+      "blob": "3f547b50b286f0df310ac57852a181834e7edf3e",
+      "sha256": "7a3f8bd7ce406ed323e1eec06e3042cb080ae607a41fbab85fdaf8a9b5252de3"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "examples/intel/MAX10/sevenseg.v",
+      "blob": "06cf7c146c550fa9446a70c7f340aed1f34ce5f8",
+      "sha256": "c64135a26058230ae5cb45ae2075187f4ad2a69ed310aa058cfeda3e9ee6b954"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/always01.v",
+      "blob": "21379cb017a2f93f66eef4e6720deaeea8b3a3c0",
+      "sha256": "4d246b05dc10a3fc50217eccb1dba86bc850c65641187b4533faf321033ad8d9"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/always02.v",
+      "blob": "8c7ef0fb5d0045d8c8dd9a377e91be3f6b9acc6d",
+      "sha256": "606508a50ab1c4fbd1c1eece7ddb141026b0a7325f774e3c9e6057512ebec025"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/always03.v",
+      "blob": "5542175e5f580cda05366385315bce955448eaeb",
+      "sha256": "b51ec77e6157eecfb38c684dcffa1fc927c3c9bfd08c1a333390113094d2b82c"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/arraycells.v",
+      "blob": "e54870f90ab16841a763dedaee9d9bf316e7492e",
+      "sha256": "f3c408df599f1677f36b0134f6ee8b5e43ba70db39848b65bab6b458acd240aa"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/arrays01.v",
+      "blob": "bd0eda29425df3d5ebeafda1e0ab58e69d2897d9",
+      "sha256": "7946bf7d3fa7a7bceec32a448056eafa8e10d2c1c1eb1a142097c308f98cebe6"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/arrays02.sv",
+      "blob": "76c2a7388deb8df00bb0fc5b1b9bc0c42769251c",
+      "sha256": "2d56ac866447c7f68c011467f83b4c0dfb4c6e26f45249648c84f4d60769d5ad"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/attrib09_case.v",
+      "blob": "d569749ca08a98fc7240e6d078667cfe0eab1cf4",
+      "sha256": "4a2e7fd5fc06a29729e03d0ec5b334c2b557c9d5418192bc8036a51ca0269d5a"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/carryadd.v",
+      "blob": "4f777f790d6ab5e8fb4065a33a11c6f631b76245",
+      "sha256": "db2d7802ad329ea9eb4dc209f8b0023b6bf46bd70bc9e26fc210097b3c5b8ae2"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/case_expr_extend.sv",
+      "blob": "d4ca2aa9b93cfec1b053ddbbf8148b6ac4aca22d",
+      "sha256": "275a4e8aafa1aa5e1ba95fe3018e1e14c6af228c9ae95db009a6df653c1f8963"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/constpower.v",
+      "blob": "451866a63c3eee81a397fbdeedae6c69e20abe56",
+      "sha256": "f5acc49cc4bb6f6b887e74b7a2b4b00fbdbc54f449ab3a4898dfa255252c2f5c"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/dynslice.v",
+      "blob": "7236ac3a59511218cd1dce5e426efebd93ea811e",
+      "sha256": "307130d78592c7f5a20ce738bb0841d6ceae56c92f8c443e82f4ac963e0818ff"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/forgen01.v",
+      "blob": "8b7aa279d3164efde3097ff597ce5630cc1cccc3",
+      "sha256": "aef04ceb7ad5b3e3d0ecee1818afe375e79f64a7847d5f1957a13140eb9484ea"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/forgen02.v",
+      "blob": "14af070c38efafd23a82da4f1d7961802e369173",
+      "sha256": "362f2cd686787c45d5f8b7b7931526a1f269aa75700cdf8ccee7f2e32ce592c2"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/forloops.v",
+      "blob": "8665222d827385190ee21ad2c838f8c46625ba7e",
+      "sha256": "9dc3a888c89ff800156aac7c8c1f52cedeb8c553d208deb100808299165713a5"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/func_block.v",
+      "blob": "0ac7ca3bf522ecbf62a57ea7a71f558d869087e9",
+      "sha256": "c9d2b363789b86c8073f5a74d2bc2c09d0a9668c484851be9bd3a9000cf63b0e"
+    },
+    {
+      "repository": "YosysHQ/yosys",
+      "commit": "ad144c7065c262b0fc5efa8cfab6f8c642a44183",
+      "path": "tests/simple/func_width_scope.v",
+      "blob": "2f82988ae1d4d432f0dbb1c969fb785a4139b7cd",
+      "sha256": "4d65b07362576e0542a38e6dffde0a79ca8ebfdacf79e9a071bf58ed4c68dd71"
+    }
+  ]
+}

@@ -4,6 +4,7 @@ mod rtl;
 mod sat;
 mod general;
 
+use general::profile::{self, Stage};
 use logic::{Graph, Word, read, number};
 use rtl::{Design, Frame};
 use std::{env, fs, process};
@@ -45,6 +46,7 @@ fn pair(g: &mut Graph, a: &Design, b: &Design, x: &[Word], qa: &[Word], qb: &[Wo
         ordered = reorder(&a.ports, &b.ports, x)?;
         ordered.as_slice()
     };
+    let _frame = profile::start(Stage::Frame);
     let l = a.frame(g, x, qa)?;
     let mut r = b.frame(g, y, qb)?;
     if a.outputs != b.outputs { r.out = reorder(&b.outputs, &a.outputs, &r.out)?; }
@@ -142,15 +144,18 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     let (gold, gate) = if let Some((_, a, b)) = timed {
         (a, b)
     } else {
+        let _read = profile::start(Stage::Read);
         gold_text = fs::read_to_string(&args[2]).map_err(|e| e.to_string())?;
         gate_text = fs::read_to_string(&args[4]).map_err(|e| e.to_string())?;
         (gold_text.as_str(), gate_text.as_str())
     };
+    let parsing = profile::start(Stage::Parse);
     let a = Design::parse(gold, &args[1], None)?;
     if deadline.is_some() && (!a.small_comb() || depth != 0 || induct) {
         return Err("use general timed query".into());
     }
     let peer = a.peer(gate, &args[1], gate_macro)?;
+    drop(parsing);
     let b = peer.as_ref().unwrap_or(&a);
     if deadline.is_some() && (!b.small_comb() || !a.small_pair(b)) {
         return Err("use general timed query".into());
@@ -168,6 +173,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         // Identical tokens still require a successful elaboration, including
         // the driver, output completeness and index checks inside frame.
         let pins = inputs(&mut g, &a, reset, false);
+        let _frame = profile::start(Stage::Frame);
         a.frame(&mut g, &pins, &[])?;
         check_time()?;
         println!("s EQUIVALENT");
@@ -231,6 +237,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         }
         frames.push((x, l.out, r.out));
         if let Some(mut model) = g.witness(diff)? {
+            let _replay = profile::start(Stage::ModelReplay);
             g.minimize(diff, &mut model);
             let vals = g.simulate(&model);
             let mut lines = Vec::new();
@@ -274,15 +281,28 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     Ok(0)
 }
 
-fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
+fn dispatch(args: Vec<String>) -> i32 {
     // Do not construct a fast-path error for scripts, BLIF or bounded
     // queries. A declined query has produced no output or consumed stdin.
     let dimacs = args.len() == 2 && args[0] == "sat";
     let pair = args.len() >= 5 && matches!(args[0].as_str(), "equiv" | "induct")
         && args[3] == "--" && !args.get(5).is_some_and(|s| s == "-timeout");
     if (dimacs || pair) && env::var("LOGICSAT_PROFILE").as_deref() != Ok("1") {
-        if let Ok(code) = run(&args, None) { process::exit(code); }
+        if let Ok(code) = run(&args, None) { return code; }
     }
-    process::exit(general::run(args));
+    general::run(args)
+}
+
+fn main() {
+    let begin = std::time::Instant::now();
+    let args = {
+        let _startup = profile::start(Stage::Startup);
+        env::args().skip(1).collect()
+    };
+    let code = {
+        let _dispatch = profile::start(Stage::Dispatch);
+        dispatch(args)
+    };
+    profile::report(begin);
+    process::exit(code);
 }

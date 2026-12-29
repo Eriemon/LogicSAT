@@ -358,14 +358,22 @@ fn solve(n: usize, db: &Formula, limit: usize) -> Res<(Option<Vec<u64>>, Vec<Row
     }
     proof.push(Vec::new());
     drop(e);
+    let _proof = crate::general::profile::start(crate::general::profile::Stage::Proof);
     replay(n, db, &proof)?;
     Ok((None, proof))
 }
 
 pub fn command(path: &str) -> Res<i32> {
+    use crate::general::profile::{start, Stage};
+    let read = start(Stage::Read);
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    drop(read);
+    let parsing = start(Stage::Parse);
     let (n, db) = parse(&text)?;
+    drop(parsing);
+    let search = start(Stage::Search);
     let (model, proof) = solve(n, &db, 1000000)?;
+    drop(search);
     let mut out = String::new();
     if let Some(m) = model {
         out.push_str("s SATISFIABLE\nv ");

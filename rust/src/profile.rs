@@ -25,8 +25,10 @@ pub enum Stage {
     ModelReplay,
     BlifWrite,
     BlifCheck,
+    Startup,
+    Read,
 }
-const LABELS: [&str; 17] = [
+const LABELS: [&str; 19] = [
     "dispatch",
     "parse",
     "link",
@@ -44,6 +46,8 @@ const LABELS: [&str; 17] = [
     "model_replay",
     "blif_write",
     "blif_check",
+    "startup",
+    "read",
 ];
 static ENABLED: OnceLock<bool> = OnceLock::new();
 static CALLS: AtomicU64 = AtomicU64::new(0);
@@ -84,7 +88,7 @@ thread_local! {static NESTED:Cell<u64>=const {Cell::new(0)};}
 pub struct Span(Option<(Stage, Instant, u64)>);
 #[inline]
 pub fn start(stage: Stage) -> Span {
-    let enabled = *ENABLED.get_or_init(|| std::env::var("LOGICSAT_PROFILE").as_deref() == Ok("1"));
+    let enabled = *ENABLED.get_or_init(|| matches!(std::env::var("LOGICSAT_PROFILE").as_deref(), Ok("1" | "stages")));
     if enabled {
         match stage {
             Stage::Search => {
@@ -143,16 +147,18 @@ pub fn cuts(hits: usize, stored: usize) {
         eprintln!("> INFO: [sweep_cache] hits={hits} stored={stored}");
     }
 }
-pub fn report() {
+pub fn report(begin: Instant) {
     if ENABLED.get() != Some(&true) {
         return;
     }
+    let wall = begin.elapsed().as_nanos();
     let values = LABELS
         .iter()
         .zip(&NS)
         .map(|(label, n)| format!("{label}={}", n.load(Ordering::Relaxed)))
         .collect::<Vec<_>>();
     eprintln!("> INFO: [profile] ns {}", values.join(" "));
+    eprintln!("> INFO: [process] main_ns={wall}");
     if QUESTIONS.load(Ordering::Relaxed) > 0 {
         eprintln!(
             "> INFO: [prepared] projections={} rows={}",

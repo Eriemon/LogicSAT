@@ -1475,6 +1475,8 @@ impl Reader {
             active_positions: BTreeMap::new(),
             functions: BTreeMap::new(),
         };
+        // Body declarations cannot add an output to the ANSI header.
+        let header_len = m.names.len();
         let mut types = BTreeMap::new();
         while !self.eat("endmodule") {
             match self.peek() {
@@ -1567,8 +1569,7 @@ impl Reader {
                         }
                         // A non-ANSI output may have a separate storage
                         // declaration. Keep its port identity and initializer.
-                        if let Some(port) = m
-                            .names
+                        if let Some(port) = m.names[..header_len]
                             .iter_mut()
                             .find(|v| v.name == d.name && v.kind == "output")
                         {
@@ -1759,9 +1760,13 @@ impl Reader {
             for p in &m.synchronous {
                 collect(&p.code, &mut ids, &mut locals);
             }
+            // Reuse the candidate set instead of scanning every declaration per net.
+            for decl in &m.names {
+                if ids.is_empty() { break; }
+                ids.remove(&decl.name);
+            }
             for n in ids {
-                if !n.contains('.') && !locals.contains(&n) && !m.names.iter().any(|d| d.name == n)
-                {
+                if !n.contains('.') && !locals.contains(&n) {
                     eprintln!("> WARNING: [rtl] implicit one-bit net {name}.{n}");
                     m.names.push(crate::cells::port("wire", n, 1));
                 }
@@ -1824,7 +1829,10 @@ pub fn load_ordered(
                 (path.strip_prefix("+rtlil:"), None)
             };
             let file = Path::new(input.unwrap_or(path));
-            let s = fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?;
+            let s = {
+                let _read = crate::profile::start(crate::profile::Stage::Read);
+                fs::read_to_string(file).map_err(|e| format!("{path}: {e}"))?
+            };
             if s.len() > 4_000_000 {
                 return Err("source size limit".into());
             }

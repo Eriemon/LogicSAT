@@ -166,6 +166,7 @@ struct Parser<'a, 'b> {
     i: usize,
     g: &'b mut Graph,
     vars: Vec<Signal<'a>>,
+    slots: Option<std::collections::HashMap<&'a str, usize>>,
     sync: bool,
     explicit: bool,
     driver: usize,
@@ -354,10 +355,10 @@ impl<'a> Design<'a> {
             if v.kind == "input" {
                 let bits = input.get(index).ok_or("missing input")?;
                 if bits.len() != v.bits.len() { return Err("input width mismatch".into()); }
-                p.vars.push(Signal { bits: bits.clone(), next: v.next.clone(), ..*v });
+                p.bind(Signal { bits: bits.clone(), next: v.next.clone(), ..*v });
                 index += 1;
             } else {
-                p.vars.push(v.clone());
+                p.bind(v.clone());
             }
         }
         p.i = self.body;
@@ -420,7 +421,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     p.set_index(k, j);
                     p.i = body;
                     while !p.take("end") { p.item(true)?; }
-                    p.vars.truncate(scope);
+                    p.leave(scope);
                 }
                 p.vars[k].bits.fill(UNKNOWN);
                 p.vars[k].driver = 0;
@@ -621,7 +622,7 @@ impl<'a> Expr<'a> {
 
 impl<'a, 'b> Parser<'a, 'b> {
     fn new(t: &'b [&'a str], g: &'b mut Graph, init: &'b [Word], state: &'b [&'a str]) -> Self {
-        Self { t, i: 0, g, vars: Vec::new(), sync: false, explicit: false, driver: 0, guard: 1,
+        Self { t, i: 0, g, vars: Vec::new(), slots: None, sync: false, explicit: false, driver: 0, guard: 1,
                invalid: 0, steps: 0, init, state, clock: "" }
     }
 
@@ -682,12 +683,38 @@ impl<'a, 'b> Parser<'a, 'b> {
         Ok(a.max(b) + 1)
     }
 
+    // Keep declaration order for state and outputs. Branches change only values.
+    fn bind(&mut self, signal: Signal<'a>) {
+        if let Some(slots) = &mut self.slots {
+            slots.insert(signal.name, self.vars.len());
+        }
+        self.vars.push(signal);
+        // Keep tiny scopes allocation-free until the declarations span a page.
+        if self.slots.is_none() && self.vars.len() * std::mem::size_of::<Signal>() >= 4096 {
+            self.slots = Some(self.vars.iter().enumerate().map(|(i, v)| (v.name, i)).collect());
+        }
+    }
+
+    fn leave(&mut self, scope: usize) {
+        if let Some(slots) = &mut self.slots {
+            for v in &self.vars[scope..] { slots.remove(v.name); }
+        }
+        self.vars.truncate(scope);
+    }
+
+    fn lookup(&self, name: &str) -> Option<usize> {
+        match &self.slots {
+            Some(slots) => slots.get(name).copied(),
+            None => self.vars.iter().position(|v| v.name == name),
+        }
+    }
+
     fn find(&self, name: &str) -> Res<usize> {
-        self.vars.iter().position(|v| v.name == name).ok_or_else(|| format!("unknown signal {}", name))
+        self.lookup(name).ok_or_else(|| format!("unknown signal {}", name))
     }
 
     fn declare(&mut self, name: &'a str, kind: &'a str, size: usize, count: usize, reg: bool, array: bool) -> Res<()> {
-        if !id(name) || self.vars.iter().any(|v| v.name == name) { return Err(format!("bad declaration {}", name)); }
+        if !id(name) || self.lookup(name).is_some() { return Err(format!("bad declaration {}", name)); }
         let state = self.state.contains(&name);
         let bits = if state {
             if !reg || kind == "input" || kind == "integer" { return Err("invalid state".into()); }
@@ -696,7 +723,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else { vec![UNKNOWN; size * count] };
         if bits.len() != size * count { return Err("bad state width".into()); }
         let next = if state { bits.clone() } else { Vec::new() };
-        self.vars.push(Signal { name, kind, size, count, bits, xmask: 0, next, driver: 0, state, array, reg, nba: false });
+        self.bind(Signal { name, kind, size, count, bits, xmask: 0, next, driver: 0, state, array, reg, nba: false });
         Ok(())
     }
 
@@ -1123,7 +1150,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             self.vars[k].bits.fill(UNKNOWN);
             self.vars[k].driver = 0;
-            self.vars.truncate(scope);
+            self.leave(scope);
         } else { self.assign(false)?; }
         Ok(())
     }

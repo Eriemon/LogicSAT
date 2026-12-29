@@ -45,3 +45,5 @@
 ## 投影细分
 
 `successor_batch` 输出每轮编号、原图变量上界、实际使用的变量数、子句数、回放节点数及后继数量。`project_build` 记录集合编码和回放锥构造。`project_search` 包括变量编号、基础搜索和最终证明检查，`project_prepare` 和 `project_check` 是它的子项。`project_replay` 包括编号恢复、检查前提及加入控制集合。上层 `projection` 还包含样本收集和临时对象释放。子阶段不可重复相加。
+
+LOGICSAT_PROFILE=stages 启用与日常命令一致的分派。startup 记录 main 内的参数收集，read 为 RTL 和 DIMACS 主文件读取。原有分阶段记录仍为线程内排除嵌套的累计时间。另行输出 [process] main_ns，起点为进入 main，终点为准备生成报告之前，不含进程创建、加载器、诊断报告输出或回收。主线程墙钟不能与跨线程累计时间相加。旧值 1 也可启用本模块。
