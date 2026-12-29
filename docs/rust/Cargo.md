@@ -1,6 +1,6 @@
 # rust/Cargo.toml 与 rust/Cargo.lock
 
-源码分支 `release/v1.1.0` 的包版本为 `1.1.0`，采用 Apache-2.0。命令行 `--version` 由 Cargo 在编译时写入。锁文件的根包版本和清单一致，第三方依赖保持原有版本和校验值。
+源码分支 `release/v1.2.0` 的包版本为 `1.2.0`，采用 Apache-2.0。命令行 `--version` 由 Cargo 在编译时写入。锁文件的根包版本和清单一致，第三方依赖保持原有版本和校验值。
 
 `logicsat` 是 Rust 2021 二进制工程。关闭自动二进制发现，唯一产品入口为 `src/main.rs`。`publish = false` 避免误发包。直接依赖包括用于 [EQY 规则](src/rules.md) 的 `regex`、[fst-reader 0.17.1](https://docs.rs/fst-reader/0.17.1/fst_reader/) 和 [wavefst 0.4.0](https://docs.rs/wavefst/0.4.0/wavefst/)。读取器和写入器均锁定精确版本，写入器关闭默认功能，只启用 `writer`、`lz4`。波形压缩由 Rust 实现，未启用 C 压缩后端。RTL 解析、布尔建模、SAT 搜索和证书复核由本包完成，运行时不调用外部工具。
 

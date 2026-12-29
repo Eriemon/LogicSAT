@@ -13,6 +13,7 @@ pub enum Expr {
     Choice(Box<Expr>, Box<Expr>, Box<Expr>),
     Slice(Box<Expr>, Box<Expr>, Option<(String, Box<Expr>)>),
     Join(Vec<Expr>),
+    CaseKey(Box<Expr>, std::sync::Arc<Vec<Expr>>),
     Repeat(Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
 }
@@ -407,7 +408,7 @@ fn write_only_nbas(action: &mut Action) -> Option<String> {
             Expr::Id(n) => {
                 read.insert(n.clone());
             }
-            Expr::Unary(_, a) => scan(a, read),
+            Expr::Unary(_, a) | Expr::CaseKey(a, _) => scan(a, read),
             Expr::Choice(c, x, y) => {
                 scan(c, read);
                 scan(x, read);
@@ -1157,16 +1158,43 @@ impl Reader {
                         self.eat(":");
                         fallback = self.statement()?;
                     } else {
-                        let mut tests = self.list(":")?.into_iter().map(|v| {
-                            Expr::Binary(kind.clone(), Box::new(key.clone()), Box::new(v))
-                        });
-                        let first = tests.next().ok_or("empty case item")?;
-                        let test = tests.fold(first, |x, y| {
-                            Expr::Binary("||".into(), Box::new(x), Box::new(y))
-                        });
-                        arms.push((test, self.statement()?));
+                        let labels = self.list(":")?;
+                        if labels.is_empty() {
+                            return Err("empty case item".into());
+                        }
+                        arms.push((labels, self.statement()?));
                     }
                 }
+                // The comparison type is shared by the selector and *all* items.
+                // Uniform sized literals already give the same type pairwise.
+                let mut labels = arms.iter().flat_map(|(items, _)| items);
+                let sized = |e: &Expr| match e {
+                    Expr::Id(raw) if raw.parse::<u32>().is_ok() => Some((32, true)),
+                    Expr::Id(raw) => raw.split_once('\'').and_then(|(w, digits)| {
+                        Some((w.parse::<usize>().ok()?, digits.starts_with(['s', 'S'])))
+                    }),
+                    _ => None,
+                };
+                let key = if let Some(first) = labels.next() {
+                    let ty = sized(first);
+                    if labels.all(|item| ty.is_some() && sized(item) == ty) {
+                        key
+                    } else {
+                        let items = arms.iter().flat_map(|(values, _)| values.iter().cloned()).collect();
+                        Expr::CaseKey(Box::new(key), std::sync::Arc::new(items))
+                    }
+                } else {
+                    key
+                };
+                let arms: Vec<_> = arms.into_iter().map(|(items, body)| {
+                    let tests = items.into_iter().map(|v| {
+                        Expr::Binary(kind.clone(), Box::new(key.clone()), Box::new(v))
+                    });
+                    let test = tests.reduce(|x, y| {
+                        Expr::Binary("||".into(), Box::new(x), Box::new(y))
+                    }).unwrap();
+                    (test, body)
+                }).collect();
                 if !explicit_default && !arms.is_empty() {
                     let tests = arms.iter().map(|(test, _)| test.clone()).collect();
                     if complete {

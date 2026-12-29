@@ -1,6 +1,6 @@
 # LogicSAT · Rattle 实验版
 
-独立的 Linux x86_64 命令行程序。[下载 v1.1.0](https://github.com/Eriemon/LogicSAT/releases/download/v1.1.0/logicsat-rattle-linux-x86_64) 后赋予执行权限，运行 `./logicsat-rattle-linux-x86_64 --version` 核对 `LogicSAT 1.1.0 Rattle`。使用带运行时索引检查的 `#![dialect(Rust)]` 方言。保留为常见二态设计和 DIMACS 编写的快速路径，并将本项目 Rust 基线的通用算法一次性移植到 [general.rt](src/general.rt) 和 [general/](src/general/)。构建和运行不读取 Rust 产品的源文件，不链接或调用 Rust 产品，也不依赖另一版本预先生成的图或证书。
+独立的 Linux x86_64 命令行程序。[下载 v1.2.0](https://github.com/Eriemon/LogicSAT/releases/download/v1.2.0/logicsat-rattle-linux-x86_64) 后赋予执行权限，运行 `./logicsat-rattle-linux-x86_64 --version` 核对 `LogicSAT 1.2.0 Rattle`。使用带运行时索引检查的 `#![dialect(Rust)]` 方言。保留为常见二态设计和 DIMACS 编写的快速路径，并将本项目 Rust 基线的通用算法一次性移植到 [general.rt](src/general.rt) 和 [general/](src/general/)。构建和运行不读取 Rust 产品的源文件，不链接或调用 Rust 产品，也不依赖另一版本预先生成的图或证书。
 
 ## 构建
 

@@ -325,7 +325,7 @@ impl Graph {
                 }
                 return Ok(Some(dst));
             }
-            Expr::Repeat(_, data) => return self.value(m, data, out),
+            Expr::Repeat(_, data) | Expr::CaseKey(data, _) => return self.value(m, data, out),
             Expr::Call(_, _) => {
                 return Err("function must be elaborated for object reconstruction".into())
             }

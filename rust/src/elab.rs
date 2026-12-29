@@ -636,6 +636,9 @@ impl<'a, 'b> Eval<'a, 'b> {
             {
                 self.is_signed(x, s) && self.is_signed(y, s)
             }
+            Expr::CaseKey(key, items) => {
+                self.is_signed(key, s) && items.iter().all(|item| self.is_signed(item, s))
+            }
             Expr::Choice(_, x, y) => self.is_signed(x, s) && self.is_signed(y, s),
             _ => false,
         }
@@ -715,6 +718,9 @@ impl<'a, 'b> Eval<'a, 'b> {
                     Ok(1)
                 }
             }
+            Expr::CaseKey(key, items) => items.iter().try_fold(self.size(key, s)?, |w, item| {
+                Ok(w.max(self.size(item, s)?))
+            }),
             Expr::Choice(_, a, b) => Ok(self.size(a, s)?.max(self.size(b, s)?)),
             Expr::Binary(op, a, b) => match &**op {
                 "==" | "!=" | "===" | "!==" | "case" | "casez" | "casex" | "<" | ">" | "<="
@@ -895,6 +901,9 @@ impl<'a, 'b> Eval<'a, 'b> {
             Ok(fit(bits, width))
         };
         let val = match e {
+            Expr::CaseKey(key, _) => {
+                return self.context(key, s, width, unsigned || !self.is_signed(e, s));
+            }
             Expr::Id(n) | Expr::Call(n, _) if n == "$initstate" => {
                 vec![f.initial_bit()]
             }
@@ -1958,13 +1967,20 @@ impl<'a, 'b> Eval<'a, 'b> {
                         hit = f.or(hit, f.truth(&self.eval(e, s, 0)?).one);
                         if f.gold_x && !f.gate.get() {
                             if let Expr::Binary(kind, key, pattern) = e {
-                                if kind == "case"
-                                    && selector.is_none_or(|first| first == key.as_ref())
-                                {
-                                    selector = Some(key.as_ref());
-                                    let width = self.size(key, s)?;
+                                // Extending an unsigned signal for comparison does not
+                                // increase the number of possible selector values.
+                                let domain = match key.as_ref() {
+                                    Expr::CaseKey(raw, _) if matches!(raw.as_ref(), Expr::Id(_))
+                                        && !self.is_signed(raw, s) => raw.as_ref(),
+                                    other => other,
+                                };
+                                if kind == "case" && selector.is_none_or(|first| first == domain) {
+                                    selector = Some(domain);
+                                    let width = self.size(domain, s)?;
                                     if width <= 9 {
-                                        if let Some(n) = integer(&self.eval(pattern, s, 0)?)
+                                        let w = self.size(key, s)?.max(self.size(pattern, s)?);
+                                        let mixed = !(self.is_signed(key, s) && self.is_signed(pattern, s));
+                                        if let Some(n) = integer(&self.context(pattern, s, w, mixed)?)
                                             .filter(|n| *n < 1 << width)
                                         {
                                             constants.insert(n);

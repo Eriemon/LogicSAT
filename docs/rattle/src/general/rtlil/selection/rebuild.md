@@ -23,3 +23,5 @@
 ## 组合过程重建
 
 `rattle/src/general/rtlil/selection/rebuild.rt` 的 `action` 递归读取带组合标记的过程体。对象名、写入对象与筛选集合继续从真实表达式取得。过程属性不会被当作新端口或生成实例。
+
+`value` 对 `CaseKey` 只沿实际选择器重建对象。用于确定比较类型的其他标签没有额外的数据连线。

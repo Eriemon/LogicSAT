@@ -1,6 +1,6 @@
 # tests/benchmark/Cargo.toml 与 Cargo.lock
 
-基准工具与产品的版本同步为 `1.1.0`，采用 Apache-2.0。此包单独构建，锁文件复用主程序中已经锁定的 `memchr`、`serde`、`serde_core`、`serde_derive`、`syn` 和 `unicode-ident` 版本，便于在同一份离线依赖源下编译。运行大规模对照需要另行提供清单和获准使用的文件。产品的公开集成测试可以直接使用仓库内的 RTL 样例。
+基准工具与产品的版本同步为 `1.2.0`，采用 Apache-2.0。此包单独构建，锁文件复用主程序中已经锁定的 `memchr`、`serde`、`serde_core`、`serde_derive`、`syn` 和 `unicode-ident` 版本，便于在同一份离线依赖源下编译。运行大规模对照需要另行提供清单和获准使用的文件。产品的公开集成测试可以直接使用仓库内的 RTL 样例。
 
 清单驱动是独立 Rust 二进制 `logicsat-benchmark`，入口为 `test_manifest.rs`。驱动通过 `serde_json` 读写标准 JSON，独立启动求解器。产品也使用相同版本的 `serde_json` 读取网表。锁文件在服务器按已有离线依赖源生成。
 

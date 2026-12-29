@@ -268,7 +268,8 @@ fn emit(b: &Boundary, ops: &[Op], top: &str) -> Res<()> {
         for (kind, pins) in [("inputs", &b.inputs), ("outputs", &b.outputs)] {
             write!(out, ".{kind}")?;
             for n in pins.keys() {
-                write!(out, " {n}")?;
+                out.write_all(b" ")?;
+                out.write_all(n.as_bytes())?;
             }
             writeln!(out)?;
         }
@@ -303,19 +304,22 @@ fn emit(b: &Boundary, ops: &[Op], top: &str) -> Res<()> {
             }
         }
         for (name, &l) in &b.outputs {
+            out.write_all(b".names")?;
             if l.abs() == T {
-                writeln!(out, ".names {name}")?;
-                if l == T {
-                    writeln!(out, "1")?;
-                }
+                out.write_all(b" ")?;
+                out.write_all(name.as_bytes())?;
+                out.write_all(if l == T { b"\n1\n" } else { b"\n" })?;
             } else {
                 let id = l.abs();
-                let bit = u8::from(l > 0);
                 if let Some(input) = names.get(&id) {
-                    writeln!(out, ".names {input} {name}\n{bit} 1")?;
+                    out.write_all(b" ")?;
+                    out.write_all(input.as_bytes())?;
                 } else {
-                    writeln!(out, ".names n{id} {name}\n{bit} 1")?;
+                    write_node(&mut out, id)?;
                 }
+                out.write_all(b" ")?;
+                out.write_all(name.as_bytes())?;
+                out.write_all(if l > 0 { b"\n1 1\n" } else { b"\n0 1\n" })?;
             }
         }
         writeln!(out, ".end")?;
@@ -485,6 +489,9 @@ fn check(f: &Logic, b: &Boundary, top: &str, mut src: &str) -> Res<bool> {
     // The graph is append-only. Keep the original prefix for every
     // hint and release the borrow before encoding an unmatched LUT.
     let mut ops = f.operations();
+    // The exporter emits output drivers in map order. Independent
+    // networks may reorder them or interleave arbitrary internal names.
+    let mut outputs = b.outputs.iter().peekable();
     let mut checked = 0;
     let mut luts = 0;
     let mut wide = 0;
@@ -525,7 +532,13 @@ fn check(f: &Logic, b: &Boundary, top: &str, mut src: &str) -> Res<bool> {
             .filter(|&i| {
                 i > 1 && (i as usize) < b.op_count && !matches!(ops[i as usize], Op::Input)
             });
-        let output = if slot.is_some() { None } else { b.outputs.get(name).copied() };
+        let output = if slot.is_some() {
+            None
+        } else if outputs.peek().is_some_and(|(key, _)| key.as_str() == name) {
+            outputs.next().map(|(_, &value)| value)
+        } else {
+            b.outputs.get(name).copied()
+        };
         let expected = output.or(hint);
         let value = if let Some(l) =
             expected.filter(|&l| signature(&ops[..b.op_count], l, pins, &mut 96) == Some(table))

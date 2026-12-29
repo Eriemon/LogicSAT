@@ -22,7 +22,11 @@ fn literal(s: &str) -> Res<Word> {
     Ok(number(x, n))
 }
 
-fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
+pub fn macro_name(s: &str) -> bool {
+    id(s) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn lex<'a>(text: &'a str, top: &str, defined: Option<&str>) -> Res<Vec<&'a str>> {
     let mut t = Vec::with_capacity((text.len() / 4).min(1024));
     let mut name_next = false;
     let mut selected = false;
@@ -49,10 +53,12 @@ fn lex<'a>(text: &'a str, top: &str, fault: bool) -> Res<Vec<&'a str>> {
         if b == 96 {
             let (line, tail) = s.split_once('\n').unwrap_or((s, ""));
             match line.trim() {
-                "\x60ifdef INJECT_FAULT" if !conditional => {
+                directive if !conditional => {
+                    let name = directive.strip_prefix("\x60ifdef ").ok_or("unsupported directive")?.trim();
+                    if !macro_name(name) { return Err("unsupported macro".into()); }
                     conditional = true;
                     had_else = false;
-                    on = fault;
+                    on = defined == Some(name);
                 }
                 "\x60else" if conditional && !had_else => { on = !on; had_else = true; }
                 "\x60endif" if conditional => { conditional = false; on = true; }
@@ -136,6 +142,7 @@ pub struct Design<'a> {
     t: Vec<&'a str>,
     body: usize,
     pub has_x: bool,
+    generated: bool,
     header: Vec<Signal<'a>>,
     pub ports: Vec<(&'a str, usize)>,
     pub outputs: Vec<(&'a str, usize)>,
@@ -214,17 +221,17 @@ impl<'a> Design<'a> {
     }
 
     pub fn generated(&self) -> bool {
-        self.t[self.body..].contains(&"generate")
+        self.generated
     }
 
-    pub fn parse(text: &'a str, top: &str, fault: bool) -> Res<Self> {
-        Self::from_tokens(lex(text, top, fault)?)
+    pub fn parse(text: &'a str, top: &str, defined: Option<&str>) -> Res<Self> {
+        Self::from_tokens(lex(text, top, defined)?)
     }
 
     // Scan the entire second file with its own preprocessor settings.
     // Only share an ordinary binary combinational module, including its header.
-    pub fn peer(&self, text: &'a str, top: &str, fault: bool) -> Res<Option<Self>> {
-        let tokens = lex(text, top, fault)?;
+    pub fn peer(&self, text: &'a str, top: &str, defined: Option<&str>) -> Res<Option<Self>> {
+        let tokens = lex(text, top, defined)?;
         if self.clock.is_empty() && !self.has_x && !self.generated() && self.t == tokens {
             return Ok(None);
         }
@@ -268,12 +275,16 @@ impl<'a> Design<'a> {
         let mut scan = body;
         let mut has_x = false;
         let mut in_generate = false;
+        let mut generated = false;
         while scan < t.len() {
             has_x |= t[scan] == "1'bx";
             // These constructs cannot be elaborated by item/stmt. Decline
             // before building a potentially expensive graph for either side.
             match t[scan] {
-                "generate" => in_generate = true,
+                "generate" => {
+                    in_generate = true;
+                    generated = true;
+                }
                 "endgenerate" => in_generate = false,
                 "function"|"casez"|"casex"|"%"|"/" => return Err("requires general elaboration".into()),
                 "if"|"always"|"always_comb"|"genvar" if in_generate =>
@@ -326,7 +337,7 @@ impl<'a> Design<'a> {
         // Bits in each state vector follow declaration order.
         let names = state;
         let header = p.vars;
-        Ok(Self { t, body, has_x, header, ports, outputs, state: shape, clock, names })
+        Ok(Self { t, body, has_x, generated, header, ports, outputs, state: shape, clock, names })
     }
 
     pub fn frame(&self, g: &mut Graph, input: &[Word], q: &[Word]) -> Res<Frame> {
@@ -340,12 +351,14 @@ impl<'a> Design<'a> {
                 p.declare(v.name, v.kind, v.size, 1, v.reg, false)?;
                 continue;
             }
-            let mut slot = v.clone();
             if v.kind == "input" {
-                slot.bits.copy_from_slice(&input[index]);
+                let bits = input.get(index).ok_or("missing input")?;
+                if bits.len() != v.bits.len() { return Err("input width mismatch".into()); }
+                p.vars.push(Signal { bits: bits.clone(), next: v.next.clone(), ..*v });
                 index += 1;
+            } else {
+                p.vars.push(v.clone());
             }
-            p.vars.push(slot);
         }
         p.i = self.body;
         p.clock = self.clock;
@@ -632,14 +645,18 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn parameters(&mut self) -> Res<()> {
+        let mut integer = false;
         loop {
-            if !self.take("parameter") { self.take("localparam"); }
-            let integer = self.take("integer");
+            // A comma alone continues the preceding declaration's type.
+            if self.take("parameter") || self.take("localparam") { integer = false; }
+            if self.take("integer") { integer = true; }
             let name = self.pop()?;
             self.eat("=")?;
             let token = self.pop()?;
             let bits = literal(token)?;
             if integer && bits.len() != 32 { return Err("integer parameter width".into()); }
+            // Negative leaves need context-dependent sign or zero extension.
+            if integer && bits[31] != 0 { return Err("signed parameter context".into()); }
             let kind = if integer || !token.contains('\'') { "signed_parameter" } else { "parameter" };
             self.declare(name, kind, bits.len(), 1, false, false)?;
             self.vars.last_mut().unwrap().bits = bits;
@@ -1044,20 +1061,28 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.merge(saved.as_ref().map_or(all.as_slice(), std::slice::from_ref), one.unwrap_or(0), s);
         } else if self.take("case") {
             self.eat("(")?;
-            let x = self.expression(0)?;
+            let mut selector = self.expr(1)?;
+            let mut computed = !selector.args.is_empty();
+            let mut wider_item = false;
+            let x = selector.eval(self.g, 0);
             self.eat(")")?;
             let parent = self.guard;
             let mut cases = Vec::new();
             let mut seen = 0;
             while self.peek() != "default" && self.peek() != "endcase" {
-                let mut label = self.expression(0)?;
-                if value(&label).is_none() { return Err("nonconstant case label".into()); }
-                if label.len() != x.len() && (label.len() > 32 || x.len() > 32) {
+                let mut item = self.expr(1)?;
+                // The comparison width reaches the operands before arithmetic.
+                // A later item can widen earlier comparisons, including arithmetic labels.
+                computed |= !item.args.is_empty();
+                wider_item |= item.n > x.len();
+                if (computed && wider_item)
+                    || (item.n != x.len() && (item.n > 32 || x.len() > 32)) {
                     return Err("ambiguous case extension".into());
                 }
+                let label = item.eval(self.g, x.len());
+                if value(&label).is_none() { return Err("nonconstant case label".into()); }
                 self.eat(":")?;
-                let match_bit = if x.len() >= label.len() {
-                    label.resize(x.len(), 0);
+                let match_bit = if x.len() == label.len() {
                     self.g.diff(&x, &label) ^ 1
                 } else {
                     let mut key = x.clone();

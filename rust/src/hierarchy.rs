@@ -169,6 +169,12 @@ fn expr(e: &mut Expr, m: &Names) {
                 expr(arg, m);
             }
         }
+        Expr::CaseKey(key, items) => {
+            expr(key, m);
+            for item in std::sync::Arc::make_mut(items) {
+                expr(item, m);
+            }
+        }
         Expr::Join(list) => {
             for part in list {
                 expr(part, m);

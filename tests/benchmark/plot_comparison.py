@@ -8,7 +8,7 @@ import statistics as stats
 from functools import lru_cache
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path(__file__).resolve().parents[2] / "results/rattle/comparison"
+ROOT = Path(__file__).resolve().parents[2] / "results/rattle/case-context"
 TOOLS = ("EQY", "Yosys SAT", "LogicSAT-rust", "LogicSAT-rattle")
 
 
@@ -97,6 +97,8 @@ def draw_page(rows, summary, winners):
     def line(x, y, u, v, weight=1.9):
         draw.line((x*SCALE, y*SCALE, u*SCALE, v*SCALE), fill="black", width=round(SCALE*weight))
 
+    # Keep a common log axis for all panels, with room for the new
+    # six-digit millisecond labels when a check takes nearly two minutes.
     def bars(col, row, title, values, note):
         x = 260 + 654*col
         y = 554 + pitch*row + gap*sum(i <= row for i in sections) + 20*min(4, max(0, row-1))
@@ -106,7 +108,7 @@ def draw_page(rows, summary, winners):
         if note:
             start = min(x, x + 440 - draw.textlength(note, font=font(23, False))/SCALE)
             label(start, y+244, note, 23, ink="#303030", max_width=574)
-        length, end = 387, 5.5
+        length = 387
         if min(values) <= .1 or max(values) >= 10**(end-1-.34):
             raise ValueError(values)
         # Long module names can use the space above the tool labels.
@@ -124,10 +126,10 @@ def draw_page(rows, summary, winners):
         base = y + 176
         line(x, y, x, base)
         line(x, base, x+length, base)
-        for j in range(6):
+        for j in range(math.ceil(end)):
             t = x + length*j/end
             line(t, base, t, base+10, 1.6)
-            label(t, base+35, f"{10**(j-1):g}", 23, anchor="ms")
+            label(t, base+35, f"{10**(j-1):g}", 20 if end > 6 else 23, anchor="ms")
 
     header = True
     n = summary["count"]
@@ -171,6 +173,8 @@ def draw_page(rows, summary, winners):
         raise ValueError("expected 16 representatives and eight summaries")
     if len({title for title, _, _ in panels}) != len(panels):
         raise ValueError("duplicate panel title")
+    maximum = max(max(values) for _, values, _ in panels)
+    end = 6.5 if maximum >= 10**(5.5-1-.34) else 5.5
     for i, entry in enumerate(panels):
         bars(i % 4, i // 4, *entry)
     output = ROOT / "LogicSAT-4x6.png"
@@ -197,9 +201,17 @@ def main():
             spec = pairs[r["id"]]
             if r["top"] != spec["top"] or r["fault"] != (spec["expect"] == "counterexample") or r["flags"] != spec["argv"][5:]:
                 raise ValueError(r["id"])
+        measured_runs = 9 if r["public"] else 5
+        if r["measured_runs"] != measured_runs or r["timeout_s"] != (90 if r["public"] else 120):
+            raise ValueError(("unexpected measurement protocol", r["id"]))
         for t in TOOLS:
             samples = r["samples"][t]
-            good = len(samples) == (8 if r["public"] else 4) and all(s["valid"] for s in samples)
+            if (not 1 <= len(samples) <= measured_runs + 1
+                    or any(not s["valid"] for s in samples[:-1])
+                    or any(s["valid"] and s["timeout"] for s in samples)
+                    or (samples[-1]["valid"] and len(samples) != measured_runs + 1)):
+                raise ValueError(("broken sample sequence", r["id"], t))
+            good = samples[-1]["valid"]
             measured = stats.median(s["ms"] for s in samples[1:]) if good else None
             if measured != r["ms"][t] or (not good and (r["public"] or t in TOOLS[2:])):
                 raise ValueError((r["id"], t))

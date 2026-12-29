@@ -17,8 +17,8 @@ import tempfile
 from test_dataset_json import inputs
 
 ROOT = Path(__file__).resolve().parents[2]
-RUST = ROOT / "results/source_release/bin/logicsat-linux-x86_64-musl"
-OUT = ROOT / "results/rattle/comparison"
+OUT = ROOT / "results/rattle/case-context"
+RUST = OUT / "logicsat-linux-x86_64-musl"
 TOOLS = ("EQY", "Yosys SAT", "LogicSAT-rust", "LogicSAT-rattle")
 
 
@@ -44,16 +44,14 @@ def cases():
         yield r["id"], top, r["expect"] == "counterexample", files, False, flags
 
 
-def commands(folder, top, inject, binary, public, flags):
+def commands(folder, top, inject, binary, flags):
     flag = "-DINJECT_FAULT=1 " if inject else ""
     gold = f"read_verilog -sv gold.sv\nprep -top {top}"
     gate = f"read_verilog -sv {flag}gate.sv\nprep -top {top}"
-    # Lower ROMs before SAT import in the defined-input suite. Both sides
-    # receive the same operation, including when EQY prepares its partitions.
-    if flags or top.startswith(("div_", "divider_")):
-        gold += "\nmemory_map\nopt_clean"
-        gate += "\nmemory_map\nopt_clean"
-    collect = f"[collect {top}]\ngroup *\n\n" if not public or top == "rr8" else ""
+    # Use the same ROM lowering and partition policy regardless of top name.
+    gold += "\nmemory_map\nopt_clean"
+    gate += "\nmemory_map\nopt_clean"
+    collect = f"[collect {top}]\ngroup *\n\n"
     (folder / "check.eqy").write_text(
         f"[gold]\n{gold}\n\n[gate]\n{gate}\n\n{collect}[strategy simple]\nuse sat\ndepth 1\n")
     # Stashing only the renamed top otherwise loses instantiated helpers.
@@ -135,8 +133,8 @@ def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
     start, stop = map(int, sys.argv[2:4])
     cpus = sorted(os.sched_getaffinity(0))
-    if not 1 <= len(cpus) <= 16:
-        raise ValueError("pin the runner to 1–16 logical CPUs")
+    if not 1 <= len(cpus) <= 12:
+        raise ValueError("pin the runner to 1–12 logical CPUs")
     root = OUT / ("inline-" + binary.name)
     root.mkdir(parents=True, exist_ok=True)
     versions = {p.name: [p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()]
@@ -159,19 +157,23 @@ def main():
         key, top, fault, sources, public, flags = spec
         for src, target in zip(sources, ("gold.sv", "gate.sv")):
             (folder / target).write_bytes(src.read_bytes())
-        cmds = commands(folder, top, public and fault, binary, public, flags)
+        cmds = commands(folder, top, public and fault, binary, flags)
         samples = {name: [] for name in TOOLS}
-        for i in range(8 if public else 4):
+        measured_runs = 9 if public else 5
+        limit = 90 if public else 120
+        # Discard exactly one warm-up and keep the full timed series.
+        for i in range(measured_runs + 1):
             for j in range(4):
                 k = (i + j + pos) % 4
                 history = samples[TOOLS[k]]
                 if history and not history[-1]["valid"]:
                     continue
-                history.append(measure(k, cmds[k], folder, i, fault, 90 if public else 12))
+                history.append(measure(k, cmds[k], folder, i, fault, limit))
         times = {k: statistics.median(v["ms"] for v in vals[1:])
-                 if len(vals) == (8 if public else 4) and all(v["valid"] for v in vals) else None
+                 if len(vals) == measured_runs + 1 and all(v["valid"] for v in vals) else None
                  for k, vals in samples.items()}
         row = dict(id=key, top=top, flags=flags, public=public, fault=fault, samples=samples, ms=times,
+                   measured_runs=measured_runs, timeout_s=limit,
                    binaries=versions, cpu=sorted(os.sched_getaffinity(0)), index=pos)
         return row
 

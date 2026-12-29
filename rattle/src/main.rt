@@ -107,7 +107,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     }
     let induct = args[0] == "induct";
     let mut verify = false;
-    let mut fault = false;
+    let mut gate_macro = None;
     let mut reset = "";
     let mut depth = 0;
     let mut undef = false;
@@ -118,7 +118,11 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
             "-verify" if !verify => verify = true,
             "-enable_undef" if !undef => undef = true,
             "-set-def-inputs" if !defined => defined = true,
-            "-DINJECT_FAULT=1" if !fault => fault = true,
+            arg if gate_macro.is_none() && arg.starts_with("-D") => {
+                let name = arg[2..].strip_suffix("=1").unwrap_or(&arg[2..]);
+                if !rtl::macro_name(name) { return Err("unsupported macro definition".into()); }
+                gate_macro = Some(name);
+            }
             "-reset" if reset.is_empty() && i + 2 < args.len() && args[i+2] == "1" => {
                 reset = &args[i+1];
                 i += 2;
@@ -142,11 +146,11 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         gate_text = fs::read_to_string(&args[4]).map_err(|e| e.to_string())?;
         (gold_text.as_str(), gate_text.as_str())
     };
-    let a = Design::parse(gold, &args[1], false)?;
+    let a = Design::parse(gold, &args[1], None)?;
     if deadline.is_some() && (!a.small_comb() || depth != 0 || induct) {
         return Err("use general timed query".into());
     }
-    let peer = a.peer(gate, &args[1], fault)?;
+    let peer = a.peer(gate, &args[1], gate_macro)?;
     let b = peer.as_ref().unwrap_or(&a);
     if deadline.is_some() && (!b.small_comb() || !a.small_pair(b)) {
         return Err("use general timed query".into());

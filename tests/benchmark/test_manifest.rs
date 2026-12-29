@@ -142,8 +142,10 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
     let build = if let Some(file) = &mut file {
         exporter.stdin(Stdio::null()).stdout(file.try_clone()?);
         let mut output = capture(&mut exporter, false)?;
-        file.rewind()?;
-        file.read_to_end(&mut output.stdout)?;
+        if output.status.success() {
+            file.rewind()?;
+            file.read_to_end(&mut output.stdout)?;
+        }
         output
     } else {
         exporter.output()?
@@ -257,7 +259,7 @@ fn mapped(exe: &Path, args: &[&str], id: &str, expected: &str, start: Instant) -
     let rejected = negative.status.code() == Some(1)
         && String::from_utf8(negative.stdout)?
             .lines()
-            .any(|l| l == format!("s DIFFERENT {port}"));
+            .any(|l| l.strip_prefix("s DIFFERENT ") == Some(port.as_str()));
     let diagnostic = String::from_utf8_lossy(&reply.stderr);
     Ok(
         json!({"id":id,"task":"blif","top":top,"expected":expected,"observed":observed,
@@ -389,23 +391,44 @@ fn input_size(row: &Value) -> Result<u64> {
     Ok(bytes)
 }
 
+// Recognize only plain packed-word declarations with literal unpacked
+// bounds. This estimates work; the solver still parses the whole design.
+fn array_bits(code: &str) -> Option<u64> {
+    fn range(text: &str) -> Option<(u64, &str)> {
+        let (bounds, rest) = text.trim_start().strip_prefix('[')?.split_once(']')?;
+        let (lo, hi) = bounds.split_once(':')?;
+        let len = lo.trim().parse::<u64>().ok()?.abs_diff(hi.trim().parse().ok()?);
+        Some((len.saturating_add(1), rest))
+    }
+    let (kind, body) = code.trim_start().split_once(char::is_whitespace)?;
+    if !matches!(kind, "reg" | "logic" | "wire") { return None; }
+    let (width, rest) = range(body)?;
+    let (name, _) = rest.split_once('[')?;
+    if !name.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return None; }
+    let (depth, _) = range(&rest[name.len()..])?;
+    Some(width.saturating_mul(depth))
+}
+
 // A short loop or a product of indexed words can expand to many LUTs.
 // Use bounded source hints only for scheduling, never for acceptance.
 fn source_weight(path: &str, bytes: u64) -> u64 {
     let Ok(text) = std::fs::read_to_string(path) else { return bytes };
     let mut loops = 0u64;
     let mut product = false;
+    let mut storage = 0u64;
     for line in text.lines() {
         let code = line.split_once("//").map_or(line, |(s, _)| s);
         if code.trim_start().strip_prefix("for").is_some_and(|s| s.trim_start().starts_with('(')) {
             loops += 1;
         }
-        if code.split_once('*').is_some_and(|(lhs, _)| lhs.trim_end().ends_with(']')) {
-            product = true;
+        // An index may itself contain multiplications.
+        product |= code.match_indices('*').any(|(i, _)| code[..i].trim_end().ends_with(']'));
+        if let Some(bits) = array_bits(code) {
+            storage = storage.saturating_add(bits);
         }
     }
     let factor = 1 + loops.min(8) + if product { 8 } else { 0 };
-    bytes.saturating_mul(factor)
+    bytes.saturating_mul(factor).saturating_add(storage.saturating_mul(16))
 }
 
 // No reference labels exist for these sources. Keep map consistency and

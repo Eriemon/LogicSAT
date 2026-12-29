@@ -21,6 +21,14 @@ def signature(row):
     return row
 
 
+def pressure(kind):
+    try:
+        line = Path("/proc/pressure", kind).read_text().splitlines()[0]
+        return int(line.split("total=")[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def batch(group, driver, solver, jobs, path):
     args = [driver, "--jobs", str(jobs)]
     if group != "labeled":
@@ -30,10 +38,14 @@ def batch(group, driver, solver, jobs, path):
     env.pop("LOGICSAT_INPUT_DIR", None)
     env.pop("LOGICSAT_PROFILE", None)
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    fields = {"psi_us": "cpu", "io_psi_us": "io", "memory_psi_us": "memory"}
+    initial = {k: pressure(kind) for k, kind in fields.items()}
     start = time.monotonic_ns()
     proc = subprocess.run(args, env=env, capture_output=True, timeout=300)
     wall = (time.monotonic_ns() - start) / 1e9
+    final = {k: pressure(kind) for k, kind in fields.items()}
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    psi = {k: None if None in (initial[k], final[k]) else final[k] - initial[k] for k in fields}
     path.write_bytes(proc.stdout)
     cases = list(map(json.loads, proc.stdout.splitlines()))
     expected, successes = GROUPS[group]
@@ -42,7 +54,12 @@ def batch(group, driver, solver, jobs, path):
             or len({x["id"] for x in cases}) != expected or valid != successes):
         raise ValueError((path, valid, proc.returncode, proc.stderr[-450:]))
     spans = [r["elapsed_us"] + r.get("mapping", {}).get("elapsed_us", 0) for r in cases]
-    return cases, dict(wall_s=wall, user_s=after.ru_utime-before.ru_utime,
+    return cases, dict(wall_s=wall, start_ns=start, **psi,
+                       minor=after.ru_minflt - before.ru_minflt,
+                       major=after.ru_majflt - before.ru_majflt,
+                       nv=after.ru_nvcsw - before.ru_nvcsw,
+                       ni=after.ru_nivcsw - before.ru_nivcsw,
+                       user_s=after.ru_utime-before.ru_utime,
                        system_s=after.ru_stime-before.ru_stime, passed=valid,
                        total_us=sum(spans), max_us=max(spans))
 

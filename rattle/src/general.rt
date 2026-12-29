@@ -66,7 +66,7 @@ fn verify(mode: &str, n: usize, db: Formula) -> Res<bool> {
 
 fn execute(args: Vec<String>) -> Res<bool> {
     if args == ["eqy", "--version"] || args == ["--version"] {
-        println!("LogicSAT 1.1.0 Rattle");
+        println!("LogicSAT 1.2.0 Rattle");
         return Ok(true);
     }
     if args.is_empty() || args[0] == "--help" || args == ["eqy", "--help"] || args == ["eqy", "-h"]

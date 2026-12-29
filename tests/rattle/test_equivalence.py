@@ -472,6 +472,20 @@ def optimization_paths(tmp):
         r = subprocess.run([RATTLE, "equiv-blif", "m", a], input=data, capture_output=True, timeout=15)
         require(r.returncode == rc, (rc, r))
 
+    # Out-of-order outputs can feed later nodes. The ordered fast path
+    # must resume name lookup without skipping duplicates or missing pins.
+    a.write_text("module m(input a,b,output x,y,z); assign x=a; assign y=b; assign z=~b; endmodule")
+    header = b".model m\n.inputs i_a_0 i_b_0\n.outputs o_x_0 o_y_0 o_z_0\n"
+    x = b".names i_a_0 o_x_0\n1 1\n"
+    y = b".names i_b_0 o_y_0\n1 1\n"
+    z = b".names o_y_0 o_z_0\n0 1\n"
+    for body, rc in ((x+y+z, 0), (y+z+x, 0), (y+x+z, 0),
+                     (y+x+z.replace(b"0 1", b"1 1"), 1),
+                     (y+x+y+z, 2), (y+z, 2), (z+y+x, 2)):
+        r = subprocess.run([RATTLE, "equiv-blif", "m", a], input=header + body + b".end\n",
+                           capture_output=True, timeout=15)
+        require(r.returncode == rc, (body, rc, r))
+
     # Check all sixteen positions of a four-input LUT, including bit order.
     net = (b".model m\n.inputs i_a_0 i_b_0 i_c_0 i_d_0\n.outputs o_y_0\n"
            b".names i_a_0 i_b_0 i_c_0 i_d_0 o_y_0\n")
