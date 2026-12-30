@@ -25,12 +25,14 @@ fn non_restoring(f: &Logic, a: &Word, d: &Word) -> (Word, Word) {
     (q, r)
 }
 
-fn subtract(dd: &mut Diagram, x: &[Lit], y: &[Lit]) -> (Vec<Lit>, Lit) {
+fn subtract(dd: &mut Diagram, x: &[Lit], y: &[Lit], width: usize) -> (Vec<Lit>, Lit) {
     let mut borrow = F;
-    let mut result = Vec::with_capacity(x.len());
+    let mut result = Vec::with_capacity(width);
     for (&a, &b) in x.iter().zip(y) {
         let p = dd.xor(a, b);
-        result.push(dd.xor(p, borrow));
+        // The guard needs only the final borrow. A step consumes only
+        // the retained low bits, but every bit contributes to the borrow.
+        if result.len() < width { result.push(dd.xor(p, borrow)); }
         borrow = dd.mux(p, b, borrow);
     }
     (result, borrow)
@@ -62,13 +64,13 @@ impl Step {
             d.push(dd.input((n + 2*i) as u32));
             prior.push(if initial { F } else { dd.input((n + 2*i + 1) as u32) });
         }
-        let (_, guard) = subtract(dd, &prior, &d);
+        let (_, guard) = subtract(dd, &prior, &d, 0);
         d.push(F);
         let mut r = prior.clone();
         let mut quotient = vec![F; stride];
         for j in (0..stride).rev() {
             r.insert(0, dd.input(j as u32));
-            let (sub, borrow) = subtract(dd, &r, &d);
+            let (sub, borrow) = subtract(dd, &r, &d, m);
             quotient[j] = -borrow;
             r = (0..m).map(|i| dd.mux(borrow, r[i], sub[i])).collect();
         }
@@ -138,18 +140,19 @@ impl Target<'_> {
         None
     }
 
-    fn prove(&self, deadline: Option<Instant>) -> Option<usize> {
+    fn prove(&self, deadline: Option<Instant>, map: &mut [Lit]) -> Option<usize> {
         for stride in [1, 2] {
             let mut cut = vec![];
             let n = self.dividend.len();
-            if n % stride != 0 {
+            // Every nonterminal stage must supply a proved boundary.
+            // A missing candidate can reject a strategy, never certify it.
+            if n % stride != 0 || (stride..n).step_by(stride).any(|i| self.cuts[i].is_empty()) {
                 continue;
             }
             // Reuse canonical nodes and exact operations, never the prior
             // stage's graph-to-variable map or a previous proof outcome.
             let mut dd = Diagram::new();
             let m = self.divisor.len();
-            let mut map = vec![0; self.ops.len()];
             let mut step = Step::new(&mut dd, n, m, stride, true);
             for i in (stride..=n).step_by(stride) {
                 if deadline.is_some_and(|t| Instant::now() >= t) {
@@ -158,11 +161,11 @@ impl Target<'_> {
                 if i == stride*2 {
                     step = Step::new(&mut dd, n, m, stride, false);
                 }
-                let mut answer = self.stage(&mut dd, &mut map, &step, &cut, i);
+                let mut answer = self.stage(&mut dd, map, &step, &cut, i);
                 if dd.exhausted {
                     dd = Diagram::new();
                     step = Step::new(&mut dd, n, m, stride, i == stride);
-                    answer = self.stage(&mut dd, &mut map, &step, &cut, i);
+                    answer = self.stage(&mut dd, map, &step, &cut, i);
                 }
                 let Some(next) = answer else {
                     break;
@@ -270,5 +273,5 @@ pub fn prove(
         remainder,
         cuts,
     }
-    .prove(deadline)
+    .prove(deadline, &mut map)
 }

@@ -578,7 +578,9 @@ impl Reader {
         self.ts.get(self.i).map_or("", String::as_str)
     }
     fn pop(&mut self) -> Res<String> {
-        let t = self.ts.get(self.i).ok_or("unexpected end of RTL")?.clone();
+        // Parsing is forward-only. Give the syntax tree the original
+        // string allocation instead of cloning each consumed token.
+        let t = std::mem::take(self.ts.get_mut(self.i).ok_or("unexpected end of RTL")?);
         self.i += 1;
         Ok(t)
     }
@@ -1433,8 +1435,7 @@ impl Reader {
                 if !later && !self.eat("=") {
                     let Expr::Id(kind) = lhs else {
                         return Err(format!(
-                            "unsupported lvalue at {:?}",
-                            &self.ts[self.i.saturating_sub(5)..self.i]
+                            "unsupported lvalue before {} near token {}", self.peek(), self.i
                         ));
                     };
                     let params = if self.eat("#") {

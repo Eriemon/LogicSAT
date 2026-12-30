@@ -48,7 +48,9 @@ const LABELS: [&str; 19] = [
 ];
 // Written once by main before dispatch or worker creation. No other
 // state is published through this flag.
-const OFF: u64 = 0;
+// A nonzero initial value keeps the read-mostly mode in initialized
+// data instead of first touching a zero page shared with mutable state.
+const OFF: u64 = u64::MAX;
 const GENERAL: u64 = 1;
 const STAGES: u64 = 2;
 static MODE: AtomicU64 = AtomicU64::new(OFF);

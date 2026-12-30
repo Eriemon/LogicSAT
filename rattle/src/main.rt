@@ -93,6 +93,33 @@ fn output_value(values: &[u64], word: &[u32], width: usize) -> String {
     binary(values, &word[..width])
 }
 
+// Keep both small sources in a single allocation. A short read is not
+// EOF and a code point may straddle the first page.
+fn read_pair(left: &str, right: &str) -> Res<(Vec<u8>, usize)> {
+    use std::io::Read;
+    let mut bytes = vec![0u8; 4096];
+    let mut used = 0;
+    let mut boundary = 0;
+    for path in [left, right] {
+        boundary = used;
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        while used < bytes.len() {
+            match file.read(&mut bytes[used..]) {
+                Ok(0) => break,
+                Ok(n) => used += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        if used == bytes.len() {
+            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            used = bytes.len();
+        }
+    }
+    bytes.truncate(used);
+    Ok((bytes, boundary))
+}
+
 fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<i32> {
     let deadline = timed.map(|t| t.0);
     // A standalone CLI invocation has no next query. Once the complete
@@ -149,14 +176,15 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
     }
     // This subset admits only fully defined inputs and internally defined bits.
     if undef != defined { return Err("expected -enable_undef with -set-def-inputs".into()); }
-    let (gold_text, gate_text);
+    let sources;
     let (gold, gate) = if let Some((_, a, b)) = timed {
         (a, b)
     } else {
         let _read = profile::start(Stage::Read);
-        gold_text = fs::read_to_string(&args[2]).map_err(|e| e.to_string())?;
-        gate_text = fs::read_to_string(&args[4]).map_err(|e| e.to_string())?;
-        (gold_text.as_str(), gate_text.as_str())
+        sources = read_pair(&args[2], &args[4])?;
+        let (left, right) = sources.0.split_at(sources.1);
+        (std::str::from_utf8(left).map_err(|_| "invalid source encoding")?,
+         std::str::from_utf8(right).map_err(|_| "invalid source encoding")?)
     };
     let parsing = profile::start(Stage::Parse);
     let a = Design::parse(gold, &args[1], None)?;

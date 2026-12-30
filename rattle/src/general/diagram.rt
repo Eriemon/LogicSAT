@@ -14,7 +14,7 @@ struct Decision {
 pub struct Diagram {
     nodes: Vec<Decision>,
     unique: Vec<Lit>,
-    memo: HashMap<(Lit, Lit), Lit>,
+    memo: HashMap<u64, Lit>,
     stack: Vec<usize>,
     pub exhausted: bool,
 }
@@ -94,7 +94,9 @@ impl Diagram {
     // AND keys are strictly ascending. XOR uses descending positive
     // operands after factoring complement edges out of the operation.
     fn apply(&mut self, x: Lit, y: Lit, parity: bool) -> Lit {
-        let k = (x, y);
+        // Preserve both signed literals and their order, including the
+        // distinction between AND and parity. Only the hash input changes.
+        let k = ((x as u32 as u64) << 32) | y as u32 as u64;
         if let Some(&v) = self.memo.get(&k) { return v; }
         let a = self.nodes[x.unsigned_abs() as usize];
         let b = self.nodes[y.unsigned_abs() as usize];

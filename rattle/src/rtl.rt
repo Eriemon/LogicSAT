@@ -91,11 +91,19 @@ fn lex<'a>(text: &'a str, top: &str, defined: Option<&str>) -> Res<Vec<&'a str>>
                 if !c.is_ascii_alphanumeric() && c != b'_' && c != b'\'' { break; }
                 n += 1;
             }
-        } else if b == b'\'' && matches!(s.as_bytes().get(1), Some(b'0' | b'1')) {
-            n = 2;
-        } else if s.len() >= 2 && s.as_bytes()[1].is_ascii()
-            && matches!(&s[..2], "=="|"!="|"<="|">="|"<<"|">>"|"&&"|"||"|"~^"|"^~"|"~&"|"~|"|"**"|"++"|"--") {
-            n = 2;
+        } else if s.len() >= 2 {
+            // Match ASCII pairs without slicing at a possible UTF-8 boundary.
+            let c = s.as_bytes()[1];
+            let pair = match b {
+                b'\'' => matches!(c, b'0' | b'1'),
+                b'=' | b'!' => c == b'=',
+                b'<' | b'>' => c == b'=' || c == b,
+                b'&' | b'|' | b'*' | b'+' | b'-' => c == b,
+                b'~' => matches!(c, b'^' | b'&' | b'|'),
+                b'^' => c == b'~',
+                _ => false,
+            };
+            if pair { n = 2; }
         }
         // Retain just the selected module, but scan the complete source for
         // duplicate definitions and directives in later modules.
@@ -144,6 +152,7 @@ pub struct Design<'a> {
     pub has_x: bool,
     generated: bool,
     pub has_product: bool,
+    declarations: usize,
     header: Vec<Signal<'a>>,
     pub ports: Vec<(&'a str, usize)>,
     pub outputs: Vec<(&'a str, usize)>,
@@ -279,6 +288,9 @@ impl<'a> Design<'a> {
         let mut in_generate = false;
         let mut generated = false;
         let mut has_product = false;
+        // Count syntactic declarations once. A generate loop can change
+        // the live count, so this is a capacity hint, never a bound.
+        let mut declarations = 0;
         while scan < t.len() {
             has_x |= t[scan] == "1'bx";
             // These constructs cannot be elaborated by item/stmt. Decline
@@ -286,13 +298,14 @@ impl<'a> Design<'a> {
             match t[scan] {
                 // Ignore wildcard event controls, which have no left operand.
                 "*" if scan > body && !matches!(t[scan-1], "@" | "(") => has_product = true,
+                "wire" | "reg" | "logic" | "integer" | "genvar" => declarations += 1,
                 "generate" => {
                     in_generate = true;
                     generated = true;
                 }
                 "endgenerate" => in_generate = false,
                 "function"|"casez"|"casex"|"%"|"/" => return Err("requires general elaboration".into()),
-                "if"|"always"|"always_comb"|"genvar" if in_generate =>
+                "if"|"always"|"always_comb" if in_generate =>
                     return Err("requires general generate elaboration".into()),
                 _ => {}
             }
@@ -342,12 +355,12 @@ impl<'a> Design<'a> {
         // Bits in each state vector follow declaration order.
         let names = state;
         let header = p.vars;
-        Ok(Self { t, body, has_x, generated, has_product, header, ports, outputs, state: shape, clock, names })
+        Ok(Self { t, body, has_x, generated, has_product, declarations, header, ports, outputs, state: shape, clock, names })
     }
 
     pub fn frame(&self, g: &mut Graph, input: &[Word], q: &[Word]) -> Res<Frame> {
         let mut p = Parser::new(&self.t, g, q, &self.names);
-        p.vars.reserve(self.header.len());
+        p.vars.reserve(self.header.len() + self.declarations.min(20000));
         let mut index = 0;
         for v in &self.header {
             // Port uniqueness and widths were checked by parse. Only
@@ -397,7 +410,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 p.parameters()?;
                 p.eat(";")?;
             }
-            "genvar" if !generated => {
+            "genvar" => {
                 p.i += 1;
                 loop {
                     let name = p.pop()?;
@@ -412,6 +425,8 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             "for" if generated => {
                 p.i += 1;
+                // A genvar declared by the loop belongs to that loop only.
+                let outer = p.vars.len();
                 let (k, start, end) = p.loop_header("genvar")?;
                 p.eat("begin")?;
                 p.eat(":")?;
@@ -429,6 +444,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
                 p.vars[k].bits.fill(UNKNOWN);
                 p.vars[k].driver = 0;
+                p.leave(outer);
             }
             "wire"|"reg"|"logic"|"integer" => {
                 let kind = p.pop()?;
@@ -437,13 +453,19 @@ impl<'a, 'b> Parser<'a, 'b> {
                     let name = p.pop()?;
                     let array = p.peek() == "[";
                     let count = p.range(true)?;
-                    p.declare(name, kind, n, count, kind != "wire", array)?;
                     if p.take("=") {
-                        if kind != "wire" || array { return Err("variable initializer".into()); }
-                        let x = p.expression(n)?;
-                        let v = p.vars.last_mut().unwrap();
-                        v.bits = x;
-                        v.driver = p.driver;
+                        if kind != "wire" || array || p.state.contains(&name) {
+                            return Err("variable initializer".into());
+                        }
+                        p.check_name(name)?;
+                        // A self-reference cannot read a value before this
+                        // declaration is driven. Bind the completed word once.
+                        let bits = p.expression(n)?;
+                        p.bind(Signal { name, kind, size: n, count, bits, xmask: 0,
+                            next: Vec::new(), driver: p.driver, state: false,
+                            array: false, reg: false, nba: false });
+                    } else {
+                        p.declare(name, kind, n, count, kind != "wire", array)?;
                     }
                     if !p.take(",") { break; }
                 }
@@ -695,7 +717,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.vars.push(signal);
         // Keep tiny scopes allocation-free until the declarations span a page.
         if self.slots.is_none() && self.vars.len() * std::mem::size_of::<Signal>() >= 4096 {
-            self.slots = Some(self.vars.iter().enumerate().map(|(i, v)| (v.name, i)).collect());
+            let mut slots = std::collections::HashMap::new();
+            slots.reserve(self.vars.capacity());
+            for (i, v) in self.vars.iter().enumerate() { slots.insert(v.name, i); }
+            self.slots = Some(slots);
         }
     }
 
@@ -717,8 +742,13 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.lookup(name).ok_or_else(|| format!("unknown signal {}", name))
     }
 
-    fn declare(&mut self, name: &'a str, kind: &'a str, size: usize, count: usize, reg: bool, array: bool) -> Res<()> {
+    fn check_name(&self, name: &str) -> Res<()> {
         if !id(name) || self.lookup(name).is_some() { return Err(format!("bad declaration {}", name)); }
+        Ok(())
+    }
+
+    fn declare(&mut self, name: &'a str, kind: &'a str, size: usize, count: usize, reg: bool, array: bool) -> Res<()> {
+        self.check_name(name)?;
         let state = self.state.contains(&name);
         let bits = if state {
             if !reg || kind == "input" || kind == "integer" { return Err("invalid state".into()); }
@@ -1167,11 +1197,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
     }
 
-    fn loop_header(&mut self, kind: &str) -> Res<(usize, usize, usize)> {
+    fn loop_header(&mut self, kind: &'static str) -> Res<(usize, usize, usize)> {
         self.eat("(")?;
-        let local = kind == "integer" && (self.take("int") || self.take("integer"));
+        let local = if kind == "genvar" {
+            self.take("genvar")
+        } else {
+            self.take("int") || self.take("integer")
+        };
         let name = self.pop()?;
-        if local { self.declare(name, "integer", 32, 1, true, false)?; }
+        if local { self.declare(name, kind, 32, 1, kind == "integer", false)?; }
         let k = self.find(name)?;
         if self.vars[k].kind != kind || self.vars[k].driver != 0 { return Err("loop variable".into()); }
         self.eat("=")?;
