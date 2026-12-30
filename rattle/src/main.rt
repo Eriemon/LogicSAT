@@ -188,9 +188,10 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         println!("s EQUIVALENT");
         return complete(0);
     }
-    // For generated reduction networks a modular identity may discharge
-    // every output before any carry chain is needed. This is proof-only.
-    if !seq && a.generated() && b.generated() {
+    // A generated reduction may be paired with another loop or a
+    // direct product. Avoid a second elaboration for unrelated logic.
+    if !seq && ((a.generated() && (b.generated() || b.has_product))
+        || (b.generated() && a.has_product)) {
         let mut abstract_graph = Graph::new();
         abstract_graph.defer_sums = true;
         if a.outputs.len() == 1 { abstract_graph.sum_width = a.outputs[0].1; }
@@ -302,14 +303,23 @@ fn dispatch(args: Vec<String>) -> i32 {
     general::run(args)
 }
 
+fn arguments() -> Vec<String> {
+    // argv[0] is the executable name, not a CLI argument. Do not
+    // allocate a temporary owned string for the path we discard.
+    let mut args = env::args();
+    args.next_bytes();
+    args.collect()
+}
+
 fn main() {
+    profile::init();
     if !profile::enabled() {
-        process::exit(dispatch(env::args().skip(1).collect()));
+        process::exit(dispatch(arguments()));
     }
     let begin = std::time::Instant::now();
     let args = {
         let _startup = profile::start(Stage::Startup);
-        env::args().skip(1).collect()
+        arguments()
     };
     let code = {
         let _dispatch = profile::start(Stage::Dispatch);

@@ -229,7 +229,15 @@ impl Graph {
             if y.iter().all(|&b| b == 0) { return x.to_vec(); }
             if x.iter().all(|&b| b == 0) { return y.to_vec(); }
             if self.defer_sums && (x.iter().any(|&b| b > 1) || y.iter().any(|&b| b > 1)) {
-                let sum: Word = (0..x.len()).map(|_| self.input()).collect();
+                // Reserve the complete word once. Deferred inputs are never
+                // simulated, so they need no witness search patterns.
+                self.nodes.reserve(x.len());
+                let mut sum = Vec::with_capacity(x.len());
+                for _ in 0..x.len() {
+                    sum.push((self.nodes.len() as u32) * 2);
+                    self.nodes.push((0, self.inputs as u32, 0));
+                    self.inputs += 1;
+                }
                 self.remember_sum(&sum, x, y);
                 // Addition commutes with reduction modulo 2^n. Keep the
                 // original width for uses that still need the guard bits.
@@ -302,7 +310,9 @@ impl Graph {
                     let mut sum = self.add(&pair[0], &pair[1], false);
                     // Each subtree multiplies by a fragment below 2^end.
                     let end = used_y.min((i + 1) * span);
-                    sum[n.min(used_x + end)..].fill(0);
+                    // Keep the full sum key in the proof-only graph. Leaving
+                    // its upper bits unconstrained is an overapproximation.
+                    if !self.defer_sums { sum[n.min(used_x + end)..].fill(0); }
                     next.push(sum);
                 }
             }

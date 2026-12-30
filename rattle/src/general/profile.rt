@@ -1,9 +1,6 @@
 //! Opt-in exclusive stage timing. Never used for search or proof selection.
 use std::cell::Cell;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    OnceLock,
-};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 #[derive(Clone, Copy)]
@@ -49,7 +46,21 @@ const LABELS: [&str; 19] = [
     "startup",
     "read",
 ];
-static ENABLED: OnceLock<bool> = OnceLock::new();
+// Written once by main before dispatch or worker creation. No other
+// state is published through this flag.
+const OFF: u64 = 0;
+const GENERAL: u64 = 1;
+const STAGES: u64 = 2;
+static MODE: AtomicU64 = AtomicU64::new(OFF);
+
+pub(crate) fn init() {
+    let mode = match std::env::var_bytes(b"LOGICSAT_PROFILE") {
+        Some(b"1") => GENERAL,
+        Some(b"stages") => STAGES,
+        _ => return,
+    };
+    MODE.store(mode, Ordering::Relaxed);
+}
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static CONFLICTS: AtomicU64 = AtomicU64::new(0);
 
@@ -60,7 +71,7 @@ pub struct Group(&'static str, Option<(Instant, u64, u64)>);
 pub fn group(label: &'static str) -> Group {
     Group(
         label,
-        (ENABLED.get() == Some(&true)).then(|| {
+        enabled().then(|| {
             (
                 Instant::now(),
                 CALLS.load(Ordering::Relaxed),
@@ -88,12 +99,12 @@ thread_local! {static NESTED:Cell<u64>=const {Cell::new(0)};}
 pub struct Span(Option<(Stage, Instant, u64)>);
 #[inline]
 pub(crate) fn enabled() -> bool {
-    *ENABLED.get_or_init(|| matches!(std::env::var("LOGICSAT_PROFILE").as_deref(), Ok("1" | "stages")))
+    MODE.load(Ordering::Relaxed) != OFF
 }
 
 #[inline]
 pub(crate) fn force_general() -> bool {
-    enabled() && std::env::var("LOGICSAT_PROFILE").as_deref() == Ok("1")
+    MODE.load(Ordering::Relaxed) == GENERAL
 }
 
 #[inline]
@@ -135,14 +146,14 @@ fn finish(stage: Stage, begin: Instant, parent: u64) {
 static PROJECTIONS: AtomicU64 = AtomicU64::new(0);
 static BASE_ROWS: AtomicU64 = AtomicU64::new(0);
 pub fn projection(rows: usize) {
-    if ENABLED.get() == Some(&true) {
+    if enabled() {
         PROJECTIONS.fetch_add(1, Ordering::Relaxed);
         BASE_ROWS.fetch_add(rows as u64, Ordering::Relaxed);
     }
 }
 static REUSED_MODELS: AtomicU64 = AtomicU64::new(0);
 pub fn reused_model() {
-    if ENABLED.get() == Some(&true) {
+    if enabled() {
         REUSED_MODELS.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -152,7 +163,7 @@ static LEARNED: AtomicU64 = AtomicU64::new(0);
 static PREFIX: AtomicU64 = AtomicU64::new(0);
 
 pub fn incremental(first: bool, rows: usize, levels: usize) {
-    if ENABLED.get() == Some(&true) {
+    if enabled() {
         DATABASES.fetch_add(u64::from(first), Ordering::Relaxed);
         QUESTIONS.fetch_add(1, Ordering::Relaxed);
         LEARNED.fetch_add(rows as u64, Ordering::Relaxed);
@@ -161,12 +172,13 @@ pub fn incremental(first: bool, rows: usize, levels: usize) {
 }
 
 pub fn cuts(hits: usize, stored: usize) {
-    if ENABLED.get() == Some(&true) {
+    if enabled() {
         eprintln!("> INFO: [sweep_cache] hits={hits} stored={stored}");
     }
 }
+#[inline(never)]
 pub fn report(begin: Instant) {
-    if ENABLED.get() != Some(&true) {
+    if !enabled() {
         return;
     }
     let wall = begin.elapsed().as_nanos();
@@ -201,7 +213,7 @@ pub fn successor_batch(
     active: usize,
     nodes: usize,
 ) {
-    if ENABLED.get() == Some(&true) {
+    if enabled() {
         eprintln!("> INFO: [project_detail] round={round} variables={variables} clauses={clauses} models={models} active={active} replay_nodes={nodes}");
     }
 }

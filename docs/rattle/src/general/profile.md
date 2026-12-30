@@ -48,10 +48,10 @@
 
 ## 开关复用
 
-enabled 在首次查询时用 OnceLock 读取 LOGICSAT_PROFILE。1 与 stages 均开启计时。主入口与带时限快速尝试仅在值为 1 时强制选择原有通用诊断路径。
+main 在分派命令和启动工作线程前调用 init，按字节读取一次 LOGICSAT_PROFILE。1 与 stages 均开启计时。主入口与带时限快速尝试仅在值为 1 时强制选择原有通用诊断路径。
 
 LOGICSAT_PROFILE=stages 启用与日常命令一致的分派。startup 记录 main 内的参数收集，read 为 RTL 和 DIMACS 主文件读取。原有分阶段记录仍为线程内排除嵌套的累计时间。另行输出 [process] main_ns，起点为 main 确定开启诊断后，终点为准备生成报告之前，不含进程创建、加载器、诊断报告输出或回收。主线程墙钟不能与跨线程累计时间相加。旧值 1 仍保留原通用诊断模式。
 
 ## 分离诊断路径
 
-enabled 由 main 首次查询，一次性记录是否开启统计。force_general 只在启用统计时区分旧值 1 与 stages。start 在禁用时返回空 Span，active_span 独立处理计数和线程局部时间。Drop 只在有起始记录时调用 finish，扣除嵌套时间。启用诊断后才开始 main_ns 的计时，包含参数收集和诊断模式下的回收，不包含最初开关读取、进程加载、最终报告或外部等待。
+MODE 是仅用于诊断的原子整数，初值 OFF。关闭时不写，只有启用统计时才存入 GENERAL 或 STAGES。enabled 和 force_general 只读取模式，不再反复访问环境或检查初始化锁。没有其他状态经该变量发布。报告生成独立于入口，不在普通模式下展开格式化代码。start 在禁用时返回空 Span，active_span 独立处理计数和线程局部时间。Drop 只在有起始记录时调用 finish，扣除嵌套时间。启用诊断后才开始 main_ns 的计时，包含参数收集和诊断模式下的回收，不包含最初开关读取、进程加载、最终报告或外部等待。

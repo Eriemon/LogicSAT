@@ -143,6 +143,7 @@ pub struct Design<'a> {
     body: usize,
     pub has_x: bool,
     generated: bool,
+    pub has_product: bool,
     header: Vec<Signal<'a>>,
     pub ports: Vec<(&'a str, usize)>,
     pub outputs: Vec<(&'a str, usize)>,
@@ -214,8 +215,8 @@ impl<'a> Design<'a> {
                 || (*t != "1'bx" && t.contains('\'') && t.contains(['x', 'X', 'z', 'Z'])))
     }
 
-    // A single unrolled network cannot use the paired modular-sum proof.
-    // Only speculate when a full truth table will fit.
+    // Under a deadline, retain the existing conservative bound on
+    // mixed pairs even if a modular proof could succeed.
     pub fn small_pair(&self, other: &Self) -> bool {
         self.generated() == other.generated()
             || self.ports.iter().map(|p| p.1).sum::<usize>() <= 13
@@ -277,11 +278,14 @@ impl<'a> Design<'a> {
         let mut has_x = false;
         let mut in_generate = false;
         let mut generated = false;
+        let mut has_product = false;
         while scan < t.len() {
             has_x |= t[scan] == "1'bx";
             // These constructs cannot be elaborated by item/stmt. Decline
             // before building a potentially expensive graph for either side.
             match t[scan] {
+                // Ignore wildcard event controls, which have no left operand.
+                "*" if scan > body && !matches!(t[scan-1], "@" | "(") => has_product = true,
                 "generate" => {
                     in_generate = true;
                     generated = true;
@@ -338,7 +342,7 @@ impl<'a> Design<'a> {
         // Bits in each state vector follow declaration order.
         let names = state;
         let header = p.vars;
-        Ok(Self { t, body, has_x, generated, header, ports, outputs, state: shape, clock, names })
+        Ok(Self { t, body, has_x, generated, has_product, header, ports, outputs, state: shape, clock, names })
     }
 
     pub fn frame(&self, g: &mut Graph, input: &[Word], q: &[Word]) -> Res<Frame> {
