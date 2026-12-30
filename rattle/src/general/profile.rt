@@ -92,31 +92,44 @@ pub(crate) fn enabled() -> bool {
 }
 
 #[inline]
+pub(crate) fn force_general() -> bool {
+    enabled() && std::env::var("LOGICSAT_PROFILE").as_deref() == Ok("1")
+}
+
+#[inline]
 pub fn start(stage: Stage) -> Span {
-    let enabled = enabled();
-    if enabled {
-        match stage {
-            Stage::Search => {
-                CALLS.fetch_add(1, Ordering::Relaxed);
-            }
-            Stage::Analyze => {
-                CONFLICTS.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
+    if enabled() { active_span(stage) } else { Span(None) }
+}
+
+// Keep clock, counters and thread-local accounting off the normal path.
+#[inline(never)]
+fn active_span(stage: Stage) -> Span {
+    match stage {
+        Stage::Search => {
+            CALLS.fetch_add(1, Ordering::Relaxed);
         }
+        Stage::Analyze => {
+            CONFLICTS.fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
     }
-    Span(enabled.then(|| (stage, Instant::now(), NESTED.with(|v| v.replace(0)))))
+    Span(Some((stage, Instant::now(), NESTED.with(|v| v.replace(0)))))
 }
 
 impl Drop for Span {
     #[inline]
     fn drop(&mut self) {
         if let Some((stage, begin, parent)) = self.0 {
-            let elapsed = begin.elapsed().as_nanos() as u64;
-            let nested = NESTED.with(|v| v.replace(parent + elapsed));
-            NS[stage as usize].fetch_add(elapsed.saturating_sub(nested), Ordering::Relaxed);
+            finish(stage, begin, parent);
         }
     }
+}
+
+#[inline(never)]
+fn finish(stage: Stage, begin: Instant, parent: u64) {
+    let elapsed = begin.elapsed().as_nanos() as u64;
+    let nested = NESTED.with(|v| v.replace(parent + elapsed));
+    NS[stage as usize].fetch_add(elapsed.saturating_sub(nested), Ordering::Relaxed);
 }
 
 static PROJECTIONS: AtomicU64 = AtomicU64::new(0);

@@ -313,7 +313,56 @@ struct Eval<'a, 'b> {
     level: usize,
 }
 
+// Generate indices are plain decimal tokens. During execution a bound
+// counter can also supply a concrete 32-bit value. Never fold an unknown
+// bit, a narrower word or an intermediate outside nonnegative signed int.
+fn decimal_index(e: &Expr, predicate: bool, state: Option<&State>) -> Option<u32> {
+    match e {
+        Expr::Id(raw) if raw.as_bytes().first()?.is_ascii_digit() => {
+            raw.parse::<u32>().ok().filter(|&v| v <= i32::MAX as u32)
+        }
+        Expr::Id(id) if !id.starts_with('$') => {
+            let s = state?;
+            let word = s.vars.get(id)?;
+            if word.len() != 32 || s.widths.get(id) != Some(&32) { return None; }
+            let value = integer(word)?;
+            (value <= i32::MAX as u128).then_some(value as u32)
+        }
+        Expr::Binary(op, a, b) => {
+            // Comparisons are one bit. Never treat their result as a
+            // 32-bit addend, even when both sides happen to be constants.
+            if !predicate && !matches!(op.as_str(), "+"|"-"|"*") { return None; }
+            let boolean = matches!(op.as_str(), "&&"|"||");
+            let x = decimal_index(a, boolean, state)?;
+            let y = decimal_index(b, boolean, state)?;
+            let v = match op.as_str() {
+                "+" => x.checked_add(y)?,
+                "-" => x.checked_sub(y)?,
+                "*" => x.checked_mul(y)?,
+                "<" => (x < y) as u32,
+                "<=" => (x <= y) as u32,
+                ">" => (x > y) as u32,
+                ">=" => (x >= y) as u32,
+                "==" => (x == y) as u32,
+                "!=" => (x != y) as u32,
+                "&&" => (x != 0 && y != 0) as u32,
+                "||" => (x != 0 || y != 0) as u32,
+                _ => return None,
+            };
+            (v <= i32::MAX as u32).then_some(v)
+        }
+        _ => None,
+    }
+}
+
 pub fn static_value(lib: &Library, module: &Module, f: &Logic, e: &Expr) -> Res<usize> {
+    // A parameter-free literal bound needs neither an empty Design nor
+    // a second signal table. Keep parameter declaration checks otherwise.
+    if let Some(value) = decimal_index(e, true, None) {
+        if !module.names.iter().any(|d| matches!(d.kind.as_str(), "parameter" | "localparam")) {
+            return Ok(value as usize);
+        }
+    }
     let empty = Design {
         lib,
         module,
@@ -364,20 +413,12 @@ fn varname(name: &str, i: isize) -> String {
 // Avoid materializing an address word for an ordinary decimal index or a
 // fully defined integer counter. Other widths and expressions need context.
 fn plain_index(e: &Expr, s: &State) -> Option<usize> {
-    let Expr::Id(id) = e else { return None };
-    if id.as_bytes().first()?.is_ascii_digit() {
-        return id.parse::<usize>().ok().filter(|&v| v <= i32::MAX as usize);
-    }
-    if id.starts_with(['$', '\'', '"']) { return None; }
-    let word = s.vars.get(id)?;
-    if word.len() != 32 || s.widths.get(id) != Some(&32) { return None; }
-    let value = integer(word)?;
-    (value <= i32::MAX as u128).then_some(value as usize)
+    decimal_index(e, false, Some(s)).map(|v| v as usize)
 }
 
 impl<'a, 'b> Eval<'a, 'b> {
     fn index(&self, e: &Expr, s: &State) -> Res<usize> {
-        if let Some(i) = plain_index(e, s) { return Ok(i); }
+        if let Some(i) = decimal_index(e, true, Some(s)) { return Ok(i as usize); }
         let v = self.eval(e, s, 0)?;
         integer(&v)
             .and_then(|v| v.try_into().ok())
@@ -385,7 +426,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     fn bound(&self, e: &Expr, s: &State) -> Res<isize> {
-        if let Some(i) = plain_index(e, s) { return Ok(i as isize); }
+        if let Some(i) = decimal_index(e, true, Some(s)) { return Ok(i as isize); }
         let w = self.eval(e, s, 0)?;
         let v = integer(&w).ok_or("non-constant bound")?;
         if w.len() == 32 {
@@ -1608,6 +1649,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     }
                     return Ok(());
                 }
+                let fixed_row = integer(&address);
                 for row in lo..=hi {
                     if row < 0
                         || address.len() < usize::BITS as usize
@@ -1615,10 +1657,14 @@ impl<'a, 'b> Eval<'a, 'b> {
                     {
                         continue;
                     }
-                    let hit =
-                        f.binary("==", address.clone(), number(row as u128, address.len()))[0];
                     let map = if later { &mut s.pending } else { &mut s.vars };
                     let data = map.get_mut(&varname(id, row)).ok_or("undriven array row")?;
+                    // Even a constant select must validate the other rows.
+                    let hit = match fixed_row {
+                        Some(k) if k != row as u128 => continue,
+                        Some(_) => ONE,
+                        None => f.binary("==", address.clone(), number(row as u128, address.len()))[0],
+                    };
                     for &(dst, value, enabled) in &lanes {
                         let mask = f.mux_bit(hit, enabled, ZERO);
                         data[dst] = f.mux_bit(mask, value, data[dst]);
@@ -2055,6 +2101,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                 }
             }
             Action::Reject(kind) => return Err(format!("reached {kind}")),
+            Action::InstanceArray(..) => return Err("unexpanded instance array".into()),
             Action::Instance(module, label, params, actual) => {
                 if !params.is_empty() {
                     return Err("unexpanded instance parameters".into());

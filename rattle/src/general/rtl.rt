@@ -44,6 +44,7 @@ pub enum Action {
     Declare(Decl),
     Property(bool, Expr),
     Instance(String, String, Vec<(String, Expr)>, Vec<(String, Expr)>),
+    InstanceArray(Box<Action>, Box<(Expr, Expr)>),
     // The flag preserves the always_comb prohibition on inferred
     // storage. An empty event list alone also describes always @*.
     Active(Vec<(String, bool)>, Box<Action>, bool),
@@ -930,8 +931,13 @@ impl Reader {
         } else {
             None
         };
+        let Some(label) = label else { return self.statement() };
+        // Functions declared here capture this block, even when an outer
+        // declaration has the same name. Restore the outer table afterwards.
+        let outer = std::mem::take(&mut self.functions);
         let mut body = self.statement()?;
-        if let Some(label) = label {
+        let functions = std::mem::replace(&mut self.functions, outer);
+        {
             let mut names = BTreeMap::new();
             if let Action::List(parts) = &body {
                 for part in parts {
@@ -942,6 +948,15 @@ impl Reader {
                             }
                         }
                     }
+                }
+            }
+            for id in functions.keys() {
+                names.insert(id.clone(), format!("{label}.{id}"));
+            }
+            for (id, (mut width, mut vars, mut code, signed)) in functions {
+                crate::general::hierarchy::bind_function(&mut width, &mut vars, &mut code, &names);
+                if self.functions.insert(names[&id].clone(), (width, vars, code, signed)).is_some() {
+                    return Err("duplicate scoped function".into());
                 }
             }
             if !names.is_empty() {
@@ -1428,9 +1443,14 @@ impl Reader {
                         vec![]
                     };
                     let label = self.name()?;
+                    let range = self.range()?;
                     let ports = self.bindings()?;
                     self.expect(";")?;
-                    return Ok(Action::Instance(kind, label, params, ports));
+                    let instance = Action::Instance(kind, label, params, ports);
+                    return Ok(match range {
+                        Some(bounds) => Action::InstanceArray(Box::new(instance), Box::new(bounds)),
+                        None => instance,
+                    });
                 }
                 let rhs = self.expr(0)?;
                 let one = Action::Assign(lhs, rhs, later);

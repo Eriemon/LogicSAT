@@ -95,6 +95,15 @@ fn output_value(values: &[u64], word: &[u32], width: usize) -> String {
 
 fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<i32> {
     let deadline = timed.map(|t| t.0);
+    // A standalone CLI invocation has no next query. Once the complete
+    // answer has been written, the OS can reclaim the in-memory graph.
+    // Timed callers and profiling still need their enclosing scopes.
+    let complete = |code| -> Res<i32> {
+        if timed.is_none() && !profile::enabled() {
+            process::exit(code);
+        }
+        Ok(code)
+    };
     let check_time = || -> Res<()> {
         if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
             return Err("timed query expired".into());
@@ -177,7 +186,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         a.frame(&mut g, &pins, &[])?;
         check_time()?;
         println!("s EQUIVALENT");
-        return Ok(0);
+        return complete(0);
     }
     // For generated reduction networks a modular identity may discharge
     // every output before any carry chain is needed. This is proof-only.
@@ -193,7 +202,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
         if mismatch(&mut abstract_graph, &l.out, &r.out) == 0 {
             check_time()?;
             println!("s EQUIVALENT");
-            return Ok(0);
+            return complete(0);
         }
         // A difference between abstract sums is inconclusive. Reuse the
         // parsed pair and the same deadline for concrete witness replay.
@@ -215,7 +224,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
             return Err("try general state relations".into());
         }
         println!("s INDUCTIVE");
-        return Ok(0);
+        return complete(0);
     }
 
     let mut frames = Vec::new();
@@ -232,7 +241,7 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
             let high = g.and(diff, bit);
             if g.witness(low)?.is_none() && g.witness(high)?.is_none() {
                 println!("c verified control cofactors=2\ns EQUIVALENT");
-                return Ok(0);
+                return complete(0);
             }
         }
         frames.push((x, l.out, r.out));
@@ -271,14 +280,14 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
             if names.is_empty() { return Err("output replay mismatch".into()); }
             check_time()?;
             println!("s COUNTEREXAMPLE\nc first_diff frame={} signals={}\n{}", frame, names.join(","), lines.join("\n"));
-            return Ok(verify as i32);
+            return complete(verify as i32);
         }
         qa = l.next;
         qb = r.next;
     }
     check_time()?;
     if seq { println!("s BOUNDED {}", depth); } else { println!("s EQUIVALENT"); }
-    Ok(0)
+    complete(0)
 }
 
 fn dispatch(args: Vec<String>) -> i32 {
@@ -287,13 +296,16 @@ fn dispatch(args: Vec<String>) -> i32 {
     let dimacs = args.len() == 2 && args[0] == "sat";
     let pair = args.len() >= 5 && matches!(args[0].as_str(), "equiv" | "induct")
         && args[3] == "--" && !args.get(5).is_some_and(|s| s == "-timeout");
-    if (dimacs || pair) && env::var("LOGICSAT_PROFILE").as_deref() != Ok("1") {
+    if (dimacs || pair) && !profile::force_general() {
         if let Ok(code) = run(&args, None) { return code; }
     }
     general::run(args)
 }
 
 fn main() {
+    if !profile::enabled() {
+        process::exit(dispatch(env::args().skip(1).collect()));
+    }
     let begin = std::time::Instant::now();
     let args = {
         let _startup = profile::start(Stage::Startup);

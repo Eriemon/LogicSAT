@@ -2337,6 +2337,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                 }
             }
             Action::Reject(kind) => return Err(format!("reached {kind}")),
+            Action::InstanceArray(..) => return Err("unexpanded instance array".into()),
             Action::Instance(module, label, params, actual) => {
                 if !params.is_empty() {
                     return Err("unexpanded instance parameters".into());

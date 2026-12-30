@@ -140,7 +140,7 @@ fn execute(args: Vec<String>) -> Res<bool> {
                 && plan.left.len() == 1 && plan.right.len() == 1
                 && plan.left[0] == args[2] && plan.right[0] == args[4]
                 && [2, 4].iter().all(|&i| !args[i].starts_with(['-', '+']))
-                && plan.deadline.is_some() && std::env::var("LOGICSAT_PROFILE").as_deref() != Ok("1")
+                && plan.deadline.is_some() && !profile::force_general()
             {
                 let read = |path: &str| -> Res<String> {
                     let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;

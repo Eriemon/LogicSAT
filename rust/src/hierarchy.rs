@@ -195,6 +195,23 @@ fn decl(d: &mut Decl, m: &Names) {
         expr(v, m);
     }
 }
+pub(crate) fn bind_function(
+    width: &mut Option<(Expr, Expr)>, vars: &mut [Decl], block: &mut Action, names: &Names,
+) {
+    let mut scope = names.clone();
+    for d in vars.iter() {
+        scope.remove(&d.name);
+    }
+    if let Some((x, y)) = width {
+        expr(x, &scope);
+        expr(y, &scope);
+    }
+    for d in vars {
+        decl(d, &scope);
+    }
+    statement(block, &scope);
+}
+
 pub(crate) fn statement(a: &mut Action, m: &Names) {
     match a {
         Action::Declare(d) => decl(d, m),
@@ -221,6 +238,11 @@ pub(crate) fn statement(a: &mut Action, m: &Names) {
             expr(c, m);
             expr(step, m);
             statement(body, m);
+        }
+        Action::InstanceArray(instance, range) => {
+            expr(&mut range.0, m);
+            expr(&mut range.1, m);
+            statement(instance, m);
         }
         Action::Instance(_, name, params, pins) => {
             rename(name, m);
@@ -318,7 +340,7 @@ fn local_names(a: &Action, m: &mut Names, scope: &str) {
 
 fn special(a: &Action) -> bool {
     match a {
-        Action::Instance(..) | Action::Active(..) | Action::Start(..) => true,
+        Action::Instance(..) | Action::InstanceArray(..) | Action::Active(..) | Action::Start(..) => true,
         Action::List(xs) => xs.iter().any(special),
         Action::Loop(_, _, _, _, b, _) => special(b),
         Action::Branch(_, x, y) => special(x) || special(y),
@@ -560,6 +582,61 @@ fn expand(
             }
             return Err("generate unrolling budget".into());
         }
+        Action::InstanceArray(instance, range) => {
+            let Action::Instance(kind, label, params, ports) = *instance else {
+                return Err("invalid instance array".into());
+            };
+            let child = lib.get(&kind).ok_or("array requires a module definition")?;
+            if !params.is_empty() || child.names.iter().any(|d| d.kind == "inout") {
+                return Err("unsupported array parameter override or inout".into());
+            }
+            let left = static_value(lib, top, f, &range.0)?;
+            let right = static_value(lib, top, f, &range.1)?;
+            let count = left.abs_diff(right).checked_add(1).ok_or("array size overflow")?;
+            if count > 8192 { return Err("instance array expansion budget".into()); }
+            let pins: Vec<_> = child.names.iter()
+                .filter(|d| matches!(d.kind.as_str(), "input" | "output"))
+                .map(|d| d.name.clone()).collect();
+            let mut links = Vec::new();
+            for (pin, actual) in bindings(ports, &pins)? {
+                let formal = child.names.iter().find(|d| d.name == pin).ok_or("missing pin")?;
+                let Expr::Id(id) = &actual else { return Err("array requires a packed net".into()) };
+                let net = top.names.iter().find(|d| d.name == *id).ok_or("unknown array net")?;
+                if net.rows.is_some() || formal.rows.is_some() {
+                    return Err("unpacked instance port".into());
+                }
+                let width = crate::elab::static_width(lib, child, f, formal)?;
+                let total = crate::elab::static_width(lib, top, f, net)?;
+                let split = if total == width && (formal.kind == "input" || count == 1) {
+                    None
+                } else if width.checked_mul(count) == Some(total) && count > 1 {
+                    let (hi, lo) = net.packed.as_ref().ok_or("missing packed range")?;
+                    Some((static_value(lib, top, f, hi)?, static_value(lib, top, f, lo)?))
+                } else {
+                    return Err("invalid instance array port width".into());
+                };
+                links.push((pin, actual, split, width));
+            }
+            // The rightmost instance takes the least significant chunk,
+            // independent of the index directions of the array and net.
+            for i in 0..count {
+                let index = if left >= right { right + i } else { right - i };
+                let mut ports = Vec::with_capacity(links.len());
+                for (pin, actual, split, width) in &links {
+                    let mut value = actual.clone();
+                    if let Some((hi, lo)) = *split {
+                        let offset = i * width;
+                        let start = if hi >= lo { lo + offset } else { lo - offset };
+                        let end = if hi >= lo { start + (width - 1) } else { start - (width - 1) };
+                        let span = (*width > 1).then(|| (":".into(), Box::new(Expr::Id(start.to_string()))));
+                        value = Expr::Slice(Box::new(value), Box::new(Expr::Id(end.to_string())), span);
+                    }
+                    ports.push((pin.clone(), value));
+                }
+                let cell = Action::Instance(kind.clone(), format!("{label}[{index}]"), vec![], ports);
+                expand(cell, lib, top, f, path, depth)?;
+            }
+        }
         Action::Instance(kind, label, mut params, ports) => {
             // Metadata contributes no functional driver in the SAT importer.
             if f.internal_cells
@@ -663,18 +740,7 @@ fn expand(
                 top.names.push(d);
             }
             for (name, (mut width, mut vars, mut block, signed)) in child.functions {
-                let mut scope = names.clone();
-                for d in &vars {
-                    scope.remove(&d.name);
-                }
-                if let Some((x, y)) = &mut width {
-                    expr(x, &scope);
-                    expr(y, &scope);
-                }
-                for d in &mut vars {
-                    decl(d, &scope);
-                }
-                statement(&mut block, &scope);
+                bind_function(&mut width, &mut vars, &mut block, &names);
                 top.functions
                     .insert(format!("{prefix}{name}"), (width, vars, block, signed));
             }
