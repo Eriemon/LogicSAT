@@ -2,7 +2,7 @@
 
 通用路径从本项目 f730cf8 的同名算法一次性移植到 Rattle 方言。后续编译不需要 Rust 产品目录。下级模块中提及的历史样本和原实现的测试只用于解释设计依据，当前版本验收以 [Rattle 实测](../comparison.md) 为准。
 
-命令行 `--version` 在读取用户输入前输出 `LogicSAT 1.2.0 Rattle`，发布时与两个 Cargo 包的版本同步。
+命令行 `--version` 在读取用户输入前输出 `LogicSAT 1.3.0 Rattle`，发布时与两个 Cargo 包的版本同步。
 
 入口注册 [counterexample](general/counterexample.md)。`equiv` 和带证明目标的 `sat` 仍由 `equiv::run` 统一处理，最短反例和导出波形不需要新的命令行参数。单文件运行不依赖外部 SAT 程序。
 

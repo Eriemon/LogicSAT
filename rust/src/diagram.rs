@@ -14,7 +14,7 @@ struct Decision {
 pub struct Diagram {
     nodes: Vec<Decision>,
     unique: HashMap<Decision, Lit>,
-    memo: HashMap<(Lit, Lit), Lit>,
+    memo: HashMap<u64, Lit>,
     pub exhausted: bool,
 }
 
@@ -47,16 +47,19 @@ impl Diagram {
             low,
             high,
         };
-        if let Some(l) = self.unique.get(&d) {
-            return *l;
-        }
+        // Check the budget only for a new key. An existing decision is
+        // still reusable at the limit and must retain its original id.
+        let vacant = match self.unique.entry(d) {
+            std::collections::hash_map::Entry::Occupied(e) => return *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => e,
+        };
         if self.nodes.len() >= 180000 || self.memo.len() >= 700000 {
             self.exhausted = true;
             return F;
         }
         let id = self.nodes.len() as Lit;
         self.nodes.push(d);
-        self.unique.insert(d, id);
+        vacant.insert(id);
         id
     }
     pub fn and(&mut self, x: Lit, y: Lit) -> Lit {
@@ -69,7 +72,8 @@ impl Diagram {
         if y == T {
             return x;
         }
-        let k = (x.min(y), x.max(y));
+        // Keep both signed 32-bit edges intact in the memo key.
+        let k = ((x.min(y) as u32 as u64) << 32) | (x.max(y) as u32 as u64);
         if let Some(&v) = self.memo.get(&k) {
             return v;
         }

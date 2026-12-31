@@ -1129,7 +1129,7 @@ fn control_closure(
         // Workers can share counterexamples but not learned clauses. The
         // hypotheses in db remain frozen until every worker has joined.
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let rejected: Vec<_> = invalid.iter().copied().map(AtomicBool::new).collect();
+        let rejected: Vec<_> = invalid.iter().copied().map(|value| AtomicBool::new(value)).collect();
         let cursor = AtomicUsize::new(0);
         let mut seen = vec![false; 2 * ops.len()];
         let key = |x: Lit| 2 * x.unsigned_abs() as usize + usize::from(x < 0);

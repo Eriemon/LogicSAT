@@ -13,9 +13,15 @@ type Res<T> = Result<T, String>;
 
 fn inputs(g: &mut Graph, d: &Design, reset: &str, active: bool) -> Vec<Word> {
     let mut x = Vec::with_capacity(d.ports.len());
+    let mut count = 0;
+
     for &(name, n) in &d.ports {
         x.push(vec![(name == reset && active) as u32; n]);
+        if name != reset && name != d.clock {
+            count += n;
+        }
     }
+    g.reserve_inputs(count);
     // Place narrow selectors above data. Interleave equal-weight operand bits.
     for group in [true, false] {
         let max = d.ports.iter().filter(|p| (p.1 <= 5) == group).map(|p| p.1).max().unwrap_or(0);
@@ -82,19 +88,92 @@ fn mismatch(g: &mut Graph, a: &[Word], b: &[Word]) -> u32 {
     diff
 }
 
-fn binary(values: &[u64], word: &[u32]) -> String {
-    word.iter().rev().map(|&lit| if read(values, lit) & 1 != 0 { '1' } else { '0' }).collect()
+fn binary(out: &mut String, values: &[u64], word: &[u32]) {
+    out.reserve(word.len());
+    for &lit in word.iter().rev() {
+        out.push(if read(values, lit) & 1 != 0 { '1' } else { '0' });
+    }
 }
 
-fn output_value(values: &[u64], word: &[u32], width: usize) -> String {
+fn output_value(out: &mut String, values: &[u64], word: &[u32], width: usize) {
     if width == 1 && word.len() == 2 && read(values, word[1]) & 1 != 0 {
-        return "x".into();
+        out.push('x');
+    } else {
+        binary(out, values, &word[..width]);
     }
-    binary(values, &word[..width])
+}
+
+// Frame indices are positive. Write decimal digits directly into
+// each reusable prefix without creating temporary formatted strings.
+fn index_text(out: &mut String, index: usize) {
+    if index >= 10 { index_text(out, index / 10); }
+    out.push((b'0' + (index % 10) as u8) as char);
+}
+
+// Format only after replay, and withhold the entire transcript until
+// every frame and the final differing outputs have been checked.
+#[inline(never)]
+fn transcript(
+    a: &Design, reset: &str, frames: &[(Vec<Word>, Vec<Word>, Vec<Word>)],
+    vals: &[u64], bits: usize,
+) -> Res<String> {
+    let frame = frames.len();
+    let seq = !a.clock.is_empty();
+    let mut lines = String::with_capacity(bits + (a.ports.len() + a.outputs.len()) * 32);
+    let mut reply = String::from("s COUNTEREXAMPLE\nc first_diff frame=");
+    index_text(&mut reply, frame);
+    reply.push_str(" signals=");
+    let names = reply.len();
+    if seq {
+        lines.push_str(&format!("c clock {} posedge outputs=before_edge sampled_input={}$sample\n", a.clock, a.clock));
+        lines.push_str(&format!("c reset frame=0 signal={} active=1\n", reset));
+        lines.push_str(&format!("v 0 {} 1\nv 0 {} 0->1\n", reset, a.clock));
+    }
+    for (j, (input, lhs, rhs)) in frames.iter().enumerate() {
+        let mut prefix = String::from("v ");
+        index_text(&mut prefix, j+1);
+        prefix.push(' ');
+        if seq {
+            lines.push_str(&format!("{}{} 0->1\n{}{}$sample 0\n", prefix, a.clock, prefix, a.clock));
+        }
+        for (k, &(name, _)) in a.ports.iter().enumerate() {
+            if name != a.clock {
+                lines.push_str(&prefix);
+                lines.push_str(name);
+                lines.push(' ');
+                binary(&mut lines, vals, &input[k]);
+                lines.push('\n');
+            }
+        }
+        for (k, &(name, width)) in a.outputs.iter().enumerate() {
+            lines.push_str(&prefix);
+            lines.push_str(name);
+            lines.push_str(" gold=");
+            let left = lines.len();
+            output_value(&mut lines, vals, &lhs[k], width);
+            let end = lines.len();
+            lines.push_str(" gate=");
+            let right = lines.len();
+            output_value(&mut lines, vals, &rhs[k], width);
+            // Compare precisely the two emitted bit strings, including X.
+            if lines[left..end] != lines[right..] {
+                if j+1 != frame { return Err("earlier difference during replay".into()); }
+                if reply.len() > names { reply.push(','); }
+                reply.push_str(name);
+            }
+            lines.push('\n');
+        }
+    }
+    if reply.len() == names { return Err("output replay mismatch".into()); }
+    reply.reserve(1 + lines.len());
+    reply.push('\n');
+    reply.push_str(&lines);
+    Ok(reply)
 }
 
 // Keep both small sources in a single allocation. A short read is not
 // EOF and a code point may straddle the first page.
+#[inline(never)]
 fn read_pair(left: &str, right: &str) -> Res<(Vec<u8>, usize)> {
     use std::io::Read;
     let mut bytes = vec![0u8; 4096];
@@ -103,17 +182,23 @@ fn read_pair(left: &str, right: &str) -> Res<(Vec<u8>, usize)> {
     for path in [left, right] {
         boundary = used;
         let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
-        while used < bytes.len() {
+        loop {
+            if used == bytes.len() {
+                // Grow geometrically for ordinary sources. At the large
+                // buffer boundary let the file reader size the remainder.
+                if used >= 64 * 1024 {
+                    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                    used = bytes.len();
+                    break;
+                }
+                bytes.resize(used * 4, 0);
+            }
             match file.read(&mut bytes[used..]) {
                 Ok(0) => break,
                 Ok(n) => used += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.to_string()),
             }
-        }
-        if used == bytes.len() {
-            file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            used = bytes.len();
         }
     }
     bytes.truncate(used);
@@ -273,42 +358,15 @@ fn run(args: &[String], timed: Option<(std::time::Instant, &str, &str)>) -> Res<
                 return complete(0);
             }
         }
+        // Only sequential traces can need a later replay of a zero miter.
+        if !seq && diff == 0 { break; }
         frames.push((x, l.out, r.out));
         if let Some(mut model) = g.witness(diff)? {
             let _replay = profile::start(Stage::ModelReplay);
-            g.minimize(diff, &mut model);
-            let vals = g.simulate(&model);
-            let mut lines = Vec::new();
-            let mut names = Vec::new();
-            if seq {
-                lines.push(format!("c clock {} posedge outputs=before_edge sampled_input={}$sample", a.clock, a.clock));
-                lines.push(format!("c reset frame=0 signal={} active=1", reset));
-                lines.push(format!("v 0 {} 1", reset));
-                lines.push(format!("v 0 {} 0->1", a.clock));
-            }
-            for (j, (input, lhs, rhs)) in frames.iter().enumerate() {
-                if seq {
-                    lines.push(format!("v {} {} 0->1", j+1, a.clock));
-                    lines.push(format!("v {} {}$sample 0", j+1, a.clock));
-                }
-                for (k, &(name, _)) in a.ports.iter().enumerate() {
-                    if name != a.clock {
-                        lines.push(format!("v {} {} {}", j+1, name, binary(&vals, &input[k])));
-                    }
-                }
-                for (k, &(name, width)) in a.outputs.iter().enumerate() {
-                    let u = output_value(&vals, &lhs[k], width);
-                    let v = output_value(&vals, &rhs[k], width);
-                    if u != v {
-                        if j+1 != frame { return Err("earlier difference during replay".into()); }
-                        names.push(name);
-                    }
-                    lines.push(format!("v {} {} gold={} gate={}", j+1, name, u, v));
-                }
-            }
-            if names.is_empty() { return Err("output replay mismatch".into()); }
+            let vals = g.replay(diff, &mut model);
+            let reply = transcript(&a, reset, &frames, &vals, g.inputs)?;
             check_time()?;
-            println!("s COUNTEREXAMPLE\nc first_diff frame={} signals={}\n{}", frame, names.join(","), lines.join("\n"));
+            std::io::write_all(1, reply.as_bytes()).expect("writing counterexample");
             return complete(verify as i32);
         }
         qa = l.next;

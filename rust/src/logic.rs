@@ -72,9 +72,13 @@ type Columns = Vec<Vec<Lit>>;
 #[derive(Default)]
 struct Graph {
     ops: Vec<Op>,
-    intern: HashMap<Op, Lit>,
+    intern: Vec<Lit>,
+    interned: usize,
     valid: HashMap<Bit, Lit>,
     weights: HashMap<Word, Columns>,
+    // An unset length bit rules out a hit. Collisions only cause a
+    // full vector lookup, and can never authorize reuse.
+    weight_lengths: u64,
     differences: HashMap<Word, (Word, Word)>,
     quotients: HashMap<(Word, u128), Word>,
     last_division: Option<(Word, Word, Word, Word)>,
@@ -82,6 +86,49 @@ struct Graph {
     // Exact equations for compressor outputs, in construction order.
     adders: Vec<(Lit, Lit, [Lit; 3])>,
     counters: HashMap<Lit, Vec<(Lit, Vec<Lit>)>>,
+}
+
+impl Graph {
+    // Slot zero is empty. Gate ids start after both reserved input nodes.
+    // The key stays in ops, so collisions never identify two operations.
+    fn slot(&self, op: Op) -> usize {
+        let (a, b, tag) = match op {
+            Op::And(a, b) => (a, b, 0u32),
+            Op::Parity(a, b) => (a, b, 1u32),
+            Op::Input => unreachable!("inputs are never interned"),
+        };
+        let hash = (a as u32).wrapping_mul(0x9e3779b1)
+            ^ (b as u32).wrapping_mul(0x85ebca77)
+            ^ tag;
+        let mask = self.intern.len() - 1;
+        let mut slot = (hash ^ (hash >> 16)) as usize & mask;
+        while self.intern[slot] != 0 && self.ops[self.intern[slot] as usize] != op {
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn grow_index(&mut self) {
+        let size = (self.intern.len() * 2).max(64);
+        let old = std::mem::replace(&mut self.intern, vec![0; size]);
+        // Every non-input node is interned. Walk the dense graph when
+        // shorter; a graph dominated by inputs keeps the sparse traversal.
+        if self.ops.len() <= old.len() {
+            for (id, &op) in self.ops.iter().enumerate() {
+                if !matches!(op, Op::Input) {
+                    let slot = self.slot(op);
+                    self.intern[slot] = id as Lit;
+                }
+            }
+        } else {
+            for id in old {
+                if id != 0 {
+                    let slot = self.slot(self.ops[id as usize]);
+                    self.intern[slot] = id;
+                }
+            }
+        }
+    }
 }
 
 pub struct Logic {
@@ -172,12 +219,15 @@ impl Logic {
         let mut d = self.data.borrow_mut();
         let lit = d.ops.len() as Lit;
         if op != Op::Input {
-            match d.intern.entry(op) {
-                std::collections::hash_map::Entry::Occupied(e) => return *e.get(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(lit);
-                }
+            if d.interned * 4 >= d.intern.len() * 3 {
+                d.grow_index();
             }
+            let slot = d.slot(op);
+            if d.intern[slot] != 0 {
+                return d.intern[slot];
+            }
+            d.intern[slot] = lit;
+            d.interned += 1;
         }
         assert!(lit < 4_000_000, "logic node budget");
         d.ops.push(op);
@@ -464,6 +514,12 @@ impl Logic {
     fn columns(&self, a: &[Bit], width: usize) -> Columns {
         let d = self.data.borrow();
         for len in (1..=a.len()).rev() {
+            if d.weight_lengths & (1u64 << (len % 64)) == 0 {
+                if a[len - 1] != ZERO {
+                    break;
+                }
+                continue;
+            }
             if let Some(cols) = d.weights.get(&a[..len]) {
                 if width <= len
                     || (len < 128
@@ -597,6 +653,7 @@ impl Logic {
         {
             let mut d = self.data.borrow_mut();
             if d.weights.len() < 32768 {
+                d.weight_lengths |= 1u64 << (out.len() % 64);
                 d.weights
                     .entry(out.clone())
                     .or_insert(terms);
@@ -641,12 +698,16 @@ impl Logic {
         let mut work = Vec::new();
         let mut out = Vec::with_capacity(terms.len());
         for col in &mut terms {
+            // The low-to-high pass sorted this column after all incoming
+            // duplicate carries. Both compaction and retain preserve order.
             col.retain(|&l| l != F);
-            col.sort_unstable();
             // The previous column drained work, including its final sum bit.
             std::mem::swap(&mut work, &mut carry);
+            let merge = !work.is_empty();
             work.extend_from_slice(col);
-            work.sort_unstable();
+            if merge {
+                work.sort_unstable();
+            }
             while work.len() >= 2 {
                 let x = work.pop().unwrap();
                 let y = work.pop().unwrap();
@@ -687,32 +748,39 @@ impl Logic {
             return vec![ZERO; width];
         }
         if factor.is_power_of_two() {
-            return shift(
-                &fit(x.to_vec(), width),
-                factor.trailing_zeros() as usize,
-                true,
-            );
+            let shift = (factor.trailing_zeros() as usize).min(width);
+            let count = x.len().min(width - shift);
+            let mut result = vec![ZERO; width];
+            result[shift..shift + count].copy_from_slice(&x[..count]);
+            return result;
         }
         // Compose exact column identities at the same modulus. A widened
         // reciprocal product must use the actual, already truncated bits.
-        let mut source = if x.len() == width {
-            self.columns(x, width)
+        // With no weight identity in the graph, input column i is
+        // just bit i. Avoid allocating a one-element vector for each bit.
+        let source = if x.len() == width && !self.data.borrow().weights.is_empty() {
+            let cols = self.columns(x, width);
+            (cols.iter().map(Vec::len).sum::<usize>() * factor.count_ones() as usize <= 65536)
+                .then_some(cols)
         } else {
-            Vec::new()
+            None
         };
-        if source.is_empty()
-            || source.iter().map(Vec::len).sum::<usize>() * factor.count_ones() as usize > 65536
-        {
-            source = x.iter().map(|b| vec![b.one]).collect();
-        }
         let mut terms = vec![vec![]; width];
         while factor != 0 {
             let offset = factor.trailing_zeros() as usize;
             if offset >= width {
                 break;
             }
-            for (i, column) in source.iter().take(width - offset).enumerate() {
-                terms[i + offset].extend(column.iter().copied().filter(|&l| l != F));
+            if let Some(cols) = &source {
+                for (dest, col) in terms[offset..].iter_mut().zip(cols) {
+                    dest.extend(col.iter().copied().filter(|&l| l != F));
+                }
+            } else {
+                for (dest, b) in terms[offset..].iter_mut().zip(x) {
+                    if b.one != F {
+                        dest.push(b.one);
+                    }
+                }
             }
             factor &= factor - 1;
         }
@@ -834,9 +902,25 @@ impl Logic {
                 return shift(&a, k, left);
             }
             let mut out = a;
-            for (i, c) in b.iter().enumerate() {
-                let k = 1usize.checked_shl(i as u32).unwrap_or(w);
-                out = self.mux(*c, &shift(&out, k, left), &out);
+            let mut next = Vec::with_capacity(w);
+            for (i, &c) in b.iter().enumerate() {
+                if c == ZERO {
+                    continue;
+                }
+                // Keep the original ascending bit-construction order.
+                let k = 1usize.checked_shl(i as u32).unwrap_or(w).min(w);
+                next.clear();
+                for (j, &old) in out.iter().enumerate() {
+                    let moved = if left {
+                        if j < k { ZERO } else { out[j-k] }
+                    } else if j < w-k {
+                        out[j+k]
+                    } else {
+                        ZERO
+                    };
+                    next.push(self.mux_bit(c, moved, old));
+                }
+                std::mem::swap(&mut next, &mut out);
             }
             return out;
         }
@@ -1287,9 +1371,16 @@ impl Logic {
             }
         }
         let active: Vec<_> = (2..uses.len()).filter(|&i| uses[i] != 0).collect();
-        let restricted = |mut work: Vec<Lit>, split: bool| {
-            let g = Logic::new(false);
-            let mut map = vec![0; graph.ops.len()];
+        // Only input, AND and parity nodes enter this Boolean scratch graph.
+        // Preserve allocations across assignments, never the node identities.
+        let mut g = Logic::new(false);
+        let mut map = vec![0; graph.ops.len()];
+        let mut restricted = |mut work: Vec<Lit>, split: bool| {
+            let storage = g.data.get_mut();
+            storage.ops.truncate(2);
+            storage.intern.fill(0);
+            storage.interned = 0;
+            map.fill(0);
             map[1] = T;
             while let Some(l) = work.pop() {
                 let i = l.unsigned_abs() as usize;

@@ -1,21 +1,15 @@
 //! A sufficient induction rule for a bounded histogram followed by an
-//! prefix or suffix pass and reverse extraction. Signal names identify a
-//! proposed recurrence only. Every transition premise is checked on the
-//! current graph before the derived bound can enter another proof.
+//! prefix or suffix pass and reverse extraction. Only the transition
+//! relation and storage geometry propose roles for the induction kernel.
+use crate::general::transition::{unique, Register, Transition};
 use crate::general::decompose::Groups;
 use crate::general::logic::{number, Bit, Logic, Word, F, T, ZERO};
 use crate::general::rtl::Res;
 use crate::general::sat::{Answer, Lit};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 type Pins = BTreeMap<String, Lit>;
-fn word(p: &Pins, name: &str) -> Word {
-    (0..)
-        .map_while(|j| p.get(&format!("{name}_{j}")).copied().map(Bit::bool))
-        .collect()
-}
-
 fn read(f: &Logic, table: &[Word], address: &[Bit]) -> Word {
     let mut level = table.to_vec();
     for &b in address {
@@ -39,6 +33,80 @@ enum Clear {
     First,
 }
 
+struct Binding<'a> {
+    control: [&'a Register; 5],
+    data: &'a [&'a Register],
+    counts: &'a [&'a Register],
+}
+
+// Group only contiguous indexed words, in numeric subscript order.
+// A sample chooses roles. Every row and every transition is proved below.
+fn tables(view: &Transition) -> Vec<Vec<&Register>> {
+    let mut groups: BTreeMap<&str, BTreeMap<usize, &Register>> = BTreeMap::new();
+    for (key, reg) in &view.words {
+        if let Some((name, index)) = key.strip_suffix(']').and_then(|x| x.rsplit_once('[')) {
+            if let Ok(i) = index.parse::<usize>() {
+                if groups.entry(name).or_default().insert(i, reg).is_some() {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    groups.into_values().filter(|rows| rows.keys().copied().eq(0..rows.len()))
+        .map(|rows| rows.into_values().collect()).collect()
+}
+
+fn bind<'a>(f: &Logic, view: &'a Transition, arrays: &'a [Vec<&'a Register>],
+    deadline: Instant) -> Res<Option<Binding<'a>>> {
+    let words: Vec<_> = view.words.iter().filter(|(key,_)| !key.contains('['))
+        .map(|(_,r)| r).collect();
+    let mut result = None;
+    for hist in arrays {
+        let bins = hist.len();
+        if !bins.is_power_of_two() || !(4..=256).contains(&bins) { continue; }
+        let w = bins.trailing_zeros() as usize;
+        let c = hist[0].q.len();
+        if !(2..=5).contains(&c) || hist.iter().any(|r| r.q.len() != c) { continue; }
+        let n = 1usize << (c-1);
+        if !arrays.iter().any(|a| a.len() == n && a.iter().all(|r| r.q.len() == w)) {
+            continue;
+        }
+        for &state in words.iter().filter(|r| r.q.len() == 4) {
+            if Instant::now() >= deadline { return Ok(None); }
+            let count_step = view.sample(f, &[(state,3)], false)?;
+            if !state.reads(&count_step,3) || !hist[0].reads(&count_step,1) { continue; }
+            let build_step = view.sample(f, &[(state,5)], false)?;
+            if !state.reads(&build_step,5) { continue; }
+            let progress = |r: &&Register| r.q.len() == c && r.q != state.q;
+            let Some(count) = unique(words.iter().copied().filter(progress)
+                .filter(|r| r.reads(&count_step,1) && r.reads(&build_step,0))) else { continue };
+            let Some(build) = unique(words.iter().copied().filter(progress)
+                .filter(|r| r.reads(&build_step,1) && r.reads(&count_step,0))) else { continue };
+            let controls = || words.iter().copied().filter(|r| r.q.len() == w &&
+                r.q != state.q && r.q != count.q && r.q != build.q);
+            for maximum in controls() {
+                if Instant::now() >= deadline { return Ok(None); }
+                let step = view.sample(f, &[(state,4),(maximum,2)], false)?;
+                if !state.reads(&step,4) || !maximum.reads(&step,2) { continue; }
+                let Some(prefix) = unique(controls().filter(|r| r.reads(&step,1)))
+                    else { continue };
+                for data in arrays {
+                    if data.len() != n || data.iter().any(|r| r.q.len() != w)
+                        || data[0].q == hist[0].q { continue; }
+                    if Instant::now() >= deadline { return Ok(None); }
+                    let changed = view.sample(f, &[(state,3),(data[0],1)], false)?;
+                    if hist[0].reads(&changed,0) && hist[1].reads(&changed,1) {
+                        if result.is_some() { return Ok(None); }
+                        result = Some(Binding { control: [state,count,build,prefix,maximum],
+                                                data, counts: hist });
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn bound(
     f: &Logic,
     p: &Pins,
@@ -46,86 +114,23 @@ pub(crate) fn bound(
     base: Lit,
     deadline: Instant,
 ) -> Res<Option<Lit>> {
-    let state = word(p, "q_current_state");
-    let count = word(p, "q_count_cnt");
-    let build = word(p, "q_build_cnt");
-    let prefix = word(p, "q_prefix_cnt");
-    let max = word(p, "q_max_val");
+    let Some(view) = Transition::read(f,p,out) else { return Ok(None) };
+    let arrays = tables(&view);
+    let Some(binding) = bind(f,&view,&arrays,deadline)? else { return Ok(None) };
+    let [st,ct,bt,pt,mx] = binding.control;
+    let rst = view.reset;
+    let both = |r: &Register| (r.q.clone(),r.d.clone());
+    let (state,ns) = both(st);
+    let (count,nc) = both(ct);
+    let (build,nb) = both(bt);
+    let (prefix,np) = both(pt);
+    let (max,nm) = both(mx);
     let c = count.len();
     let w = prefix.len();
-    if state.len() != 4
-        || !(2..=5).contains(&c)
-        || !(2..=8).contains(&w)
-        || build.len() != c
-        || max.len() != w
-    {
-        return Ok(None);
-    }
-    let n = 1usize << (c - 1);
-    let bins = 1usize << w;
-    let Some(&rst) = p.get("i_rst_0") else {
-        return Ok(None);
-    };
-    let Some(&clk) = p.get("i_clk_0") else {
-        return Ok(None);
-    };
-    // The induction steps below use one clock and a common async reset.
-    // Other writers or another event domain require a different lemma.
-    if out.get("e0_event:0:true_0") != Some(&clk)
-        || out.get("e0_event:1:true_0") != Some(&rst)
-        || out.keys().any(|k| {
-            k.starts_with('e')
-                && !(k.starts_with("e0_next:")
-                    || k == "e0_event:0:true_0"
-                    || k == "e0_event:1:true_0")
-        })
-    {
-        return Ok(None);
-    }
-    let mut legal = HashSet::new();
-    let mut add = |key: String, len: usize| -> Option<(Word, Word)> {
-        let q = word(p, &format!("q_{key}"));
-        let d = word(out, &format!("d_{key}"));
-        if q.len() != len || d.len() != len {
-            return None;
-        }
-        for (j, (&old, &next)) in q.iter().zip(&d).enumerate() {
-            if old.one <= 1
-                || !legal.insert(old.one)
-                || *out.get(&format!("e0_next:{key}_{j}")).unwrap_or(&old.one) != next.one
-            {
-                return None;
-            }
-        }
-        Some((q, d))
-    };
-    let Some((_, ns)) = add("current_state".into(), 4) else {
-        return Ok(None);
-    };
-    let Some((_, nc)) = add("count_cnt".into(), c) else {
-        return Ok(None);
-    };
-    let Some((_, nb)) = add("build_cnt".into(), c) else {
-        return Ok(None);
-    };
-    let Some((_, np)) = add("prefix_cnt".into(), w) else {
-        return Ok(None);
-    };
-    let Some((_, nm)) = add("max_val".into(), w) else {
-        return Ok(None);
-    };
-    let Some(data) = (0..n)
-        .map(|i| add(format!("data_array[{i}]"), w))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    let Some(hist) = (0..bins)
-        .map(|i| add(format!("count_array[{i}]"), c))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
+    let n = binding.data.len();
+    let bins = binding.counts.len();
+    let data: Vec<_> = binding.data.iter().map(|r| both(r)).collect();
+    let hist: Vec<_> = binding.counts.iter().map(|r| both(r)).collect();
     let keys: Vec<_> = data.iter().map(|s| s.0.clone()).collect();
     let counters: Vec<_> = hist.iter().map(|s| s.0.clone()).collect();
     let eq = |a: &Word, x: usize| f.same(a, &number(x as u128, a.len()), false);
@@ -252,8 +257,8 @@ pub(crate) fn bound(
         for (i, x) in state.iter().enumerate() {
             model[x.one as usize] = phase >> i & 1 == 1;
         }
-        if let Some(&start) = p.get("i_start_0") {
-            model[start as usize] = true;
+        for &pin in &view.enables {
+            model[pin as usize] = true;
         }
         model[hist[0].0[0].one as usize] = true;
         f.replay(&mut model, &[])?;
@@ -363,7 +368,7 @@ pub(crate) fn bound(
     // sums disjoint bins. Thus each bin is at most n and covers its own
     // multiplicity. Extraction decrements only the bin of the next record,
     // retaining that lower bound for the remaining prefix of records.
-    if matches!(rules.split(f, p, deadline)?, Answer::Unsat) {
+    if matches!(rules.split_on(f, &state.iter().map(|b| b.one).collect::<Vec<_>>(), deadline)?, Answer::Unsat) {
         println!(
             "c histogram recurrence proved records={n} bins={bins} suffix={suffix} lookahead={lookahead} groups={}",
             rules.groups

@@ -161,7 +161,7 @@ impl Plan {
                     plan.steps = (n != 0).then_some(n);
                 }
                 "-show" => {
-                    plan.show.extend(arg()?.split(',').map(str::to_owned));
+                    plan.show.insert(arg()?.to_owned());
                 }
                 "-show-inputs" | "-show-outputs" | "-show-ports" | "-show-regs"
                 | "-show-public" | "-show-all" => {
@@ -348,6 +348,9 @@ pub fn translate(plan: &Plan, signals: &Signals) -> Signals {
 }
 
 fn compatible(plan: &Plan, a: &Widths, b: &Widths) -> bool {
+    if plan.rename.is_empty() {
+        return a == b;
+    }
     let keys: BTreeMap<_, _> = a
         .iter()
         .map(|(n, w)| (plan.other_name(n).to_string(), *w))
@@ -381,8 +384,8 @@ fn init(f: &Logic, plan: &Plan, d: &Design) -> Res<Signals> {
         }
     }
     for (names, text) in &plan.init {
-        let fields: Vec<_> = names
-            .split(',')
+        let fields: Vec<_> = signal_parts(&state, names)
+            .into_iter()
             .rev()
             .map(|v| coordinates(&state, d.offsets(), v))
             .collect::<Res<_>>()?;
@@ -408,12 +411,48 @@ fn init(f: &Logic, plan: &Plan, d: &Design) -> Res<Signals> {
     Ok(state)
 }
 
+// Resolve a declared escaped name before treating its commas as
+// concatenation separators. A following bit or part select belongs to it.
+fn exact_signal(signals: &Signals, id: &str) -> bool {
+    signals.contains_key(id) || id.strip_suffix(']')
+        .and_then(|text| text.rsplit_once('['))
+        .is_some_and(|(base, _)| signals.contains_key(base))
+}
+
+fn signal_parts<'a>(signals: &Signals, mut text: &'a str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    while let Some(first) = text.find(',') {
+        let mut end = first;
+        if text.starts_with('\\') {
+            if exact_signal(signals, text) {
+                break;
+            }
+            for (i, _) in text.rmatch_indices(',') {
+                if i == first || exact_signal(signals, &text[..i]) {
+                    end = i;
+                    break;
+                }
+            }
+        }
+        parts.push(&text[..end]);
+        text = &text[end + 1..];
+    }
+    parts.push(text);
+    parts
+}
+
 fn coordinates<'a>(
     signals: &Signals,
     offsets: &BTreeMap<String, (isize, isize)>,
     id: &'a str,
 ) -> Res<(&'a str, usize, usize)> {
-    let id = id.strip_prefix('\\').unwrap_or(id);
+    // An escaped RTL identifier can itself contain punctuation. Resolve
+    // the declared spelling before trying the command-line shorthand.
+    let id = if let Some(short) = id.strip_prefix('\\') {
+        if exact_signal(signals, id) { id } else { short }
+    } else {
+        id
+    };
     let (key, lo, hi) = if let Some(v) = signals.get(id) {
         (id, 0, v.len())
     } else {
@@ -454,7 +493,10 @@ fn selection<'a>(frame: &'a Frame, id: &'a str) -> Res<(&'a str, usize, &'a [Bit
 // A SigSpec lists high chunks first. Constraint precedence and removal
 // remain per underlying bit, even across overlapping concatenations.
 fn chunks<'a>(frame: &'a Frame, id: &'a str) -> Res<Vec<(&'a str, usize, &'a [Bit])>> {
-    id.split(',')
+    if !id.contains(',') {
+        return Ok(vec![selection(frame, id)?]);
+    }
+    signal_parts(&frame.signals, id).into_iter()
         .rev()
         .map(|part| selection(frame, part))
         .collect()
@@ -484,9 +526,9 @@ pub(crate) fn signal<'a>(frame: &'a Frame, id: &'a str) -> Res<&'a [Bit]> {
 }
 
 fn value(f: &Logic, frame: &Frame, raw: &str, width: usize, truncate: bool) -> Res<Word> {
-    if raw.contains(',') {
+    if raw.contains(',') && !(raw.starts_with('\\') && exact_signal(&frame.signals, raw)) {
         let mut out = vec![];
-        for part in raw.split(',').rev() {
+        for part in signal_parts(&frame.signals, raw).into_iter().rev() {
             if part.starts_with(|c: char| c.is_ascii_digit() || c == '\'') {
                 let size = literal(part, 0, f)?.len();
                 out.extend(value(f, frame, part, size, truncate)?);
@@ -928,7 +970,16 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
         }
         let frame = a.frame(f, &input, &left)?;
         let other = if let Some(g) = b {
-            Some(g.frame(f, &translate(p, &input), &right)?)
+            // Frame construction only borrows primary inputs. An identity
+            // mapping needs neither a second map nor copies of the words.
+            let mapped;
+            let gate_input = if p.rename.is_empty() {
+                &input
+            } else {
+                mapped = translate(p, &input);
+                &mapped
+            };
+            Some(g.frame(f, gate_input, &right)?)
         } else {
             None
         };
@@ -988,11 +1039,20 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
             vec![]
         };
         let mut display = vec![];
+        // Escaped names can be resolved only after elaborating the frame.
+        let expanded;
+        let shown = if p.show.iter().any(|s| s.contains(',')) {
+            expanded = p.show.iter().flat_map(|s| signal_parts(&frame.signals, s))
+                .map(str::to_owned).collect::<BTreeSet<_>>();
+            &expanded
+        } else {
+            &p.show
+        };
         let mut selected: BTreeSet<_> = a
             .inputs
             .keys()
             .chain(a.outputs.keys())
-            .chain(p.show.iter().filter(|n| !n.starts_with('-')))
+            .chain(shown.iter().filter(|n| !n.starts_with('-')))
             .collect();
         let all = p.show.contains("-show-all") || p.show.contains("-show-public");
         if all {
@@ -1005,7 +1065,7 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
             let is_input = a.inputs.contains_key(name);
             let keep = all
                 || p.show.is_empty()
-                || p.show.contains(name)
+                || shown.contains(name)
                 || p.show.contains("-show-ports")
                 || p.show.contains("-show-regs") && a.regs.contains_key(name)
                 || (is_input && p.show.contains("-show-inputs"))
@@ -1086,14 +1146,20 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
         goals.push(bad);
     }
     // Enumerate distinct observations, never the auxiliary CNF variables.
-    let observed: Vec<Bit> = frames
-        .iter()
-        .flat_map(|row| {
-            row.display.iter().flat_map(|(_, bits, other)| {
-                bits.iter().copied().chain(other.iter().flatten().copied())
+    // A single ordinary answer needs no projection and no blocking clause.
+    // Display and recheck still use the complete original frames.
+    let observed: Vec<Bit> = if p.limit > 1 || p.max_unknown {
+        frames
+            .iter()
+            .flat_map(|row| {
+                row.display.iter().flat_map(|(_, bits, other)| {
+                    bits.iter().copied().chain(other.iter().flatten().copied())
+                })
             })
-        })
-        .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut projection = vec![];
     if p.limit > 1 || p.max_unknown {
         projection.extend(observed.iter().flat_map(|b| [b.one, b.zero]));
@@ -1298,26 +1364,28 @@ pub fn run(p: &Plan, a: &Design, b: Option<&Design>, f: &Logic) -> Res<bool> {
                 if proof {
                     p.negative_result.set(true);
                 }
-                let mut block = vec![];
-                for &bit in &observed {
-                    let hi = sat::holds(&model, bit.one);
-                    let lo = sat::holds(&model, bit.zero);
-                    if p.max_unknown && !hi && !lo {
-                        continue;
-                    }
-                    if hi {
-                        block.push(-bit.one);
-                    } else if lo {
-                        block.push(-bit.zero);
-                    } else {
-                        block.extend([bit.one, bit.zero]);
-                    }
-                }
                 let trace = counterexample::display(p, a, &frames[..count], &model, proof)?;
                 if i == 0 {
                     save_trace(p, &trace)?;
                 }
-                db.push(block);
+                if i + 1 < p.limit {
+                    let mut block = vec![];
+                    for &bit in &observed {
+                        let hi = sat::holds(&model, bit.one);
+                        let lo = sat::holds(&model, bit.zero);
+                        if p.max_unknown && !hi && !lo {
+                            continue;
+                        }
+                        if hi {
+                            block.push(-bit.one);
+                        } else if lo {
+                            block.push(-bit.zero);
+                        } else {
+                            block.extend([bit.one, bit.zero]);
+                        }
+                    }
+                    db.push(block);
+                }
             }
         }
     }

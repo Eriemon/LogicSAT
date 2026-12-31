@@ -1049,92 +1049,184 @@ fn reachable(
     Ok(f.all(guards))
 }
 
-// Infer an ordered allocation and stack invariant for a packed tree.
-// Names select candidate words, never axioms. Check every candidate
-// against the actual next-state logic before restricting valid bits.
+// The q/d/i and event tags belong to the boundary protocol. A user
+// identifier only joins bits and matching old and next values.
+pub(crate) struct Register {
+    pub q: Word,
+    pub d: Word,
+    explicit: bool,
+}
+
+pub(crate) struct Transition {
+    pub words: BTreeMap<String, Register>,
+    pub reset: Lit,
+    pub enables: Vec<Lit>,
+}
+
+impl Transition {
+    pub fn read(f: &Logic, p: &Pins, out: &Pins) -> Option<Self> {
+        let clock = *out.get("e0_event:0:true_0")?;
+        let reset = *out.get("e0_event:1:true_0")?;
+        let primary: HashSet<_> = p.iter().filter(|(k, _)| k.starts_with("i_"))
+            .map(|(_, &bit)| bit).collect();
+        if clock == reset || !primary.contains(&clock) || !primary.contains(&reset)
+            || out.keys().any(|k| k.starts_with('e') && !k.starts_with("e0_next:")
+                && k != "e0_event:0:true_0" && k != "e0_event:1:true_0") {
+            return None;
+        }
+        let ops = f.operations();
+        let input = |bit: Lit| bit > 1 && matches!(ops.get(bit as usize), Some(crate::logic::Op::Input));
+        if !primary.iter().all(|&x| input(x)) { return None; }
+        let mut seen = primary.clone();
+        let mut words = BTreeMap::new();
+        for pin in p.keys() {
+            let Some(key) = pin.strip_prefix("q_").and_then(|k| k.strip_suffix("_0")) else {
+                continue;
+            };
+            let mut q = Vec::new();
+            let mut d = Vec::new();
+            let mut explicit = true;
+            for j in 0.. {
+                let Some(&old) = p.get(&format!("q_{key}_{j}")) else { break };
+                let next = *out.get(&format!("d_{key}_{j}"))?;
+                let write = out.get(&format!("e0_next:{key}_{j}"));
+                if !input(old) || !seen.insert(old) || write.copied().unwrap_or(old) != next {
+                    return None;
+                }
+                explicit &= write.is_some();
+                q.push(Bit::bool(old));
+                d.push(Bit::bool(next));
+            }
+            words.insert(key.to_owned(), Register { q, d, explicit });
+        }
+        // Every state bit must belong to a single contiguous word.
+        if seen.len() != primary.len() + p.keys().filter(|k| k.starts_with("q_")).count() {
+            return None;
+        }
+        let enables = primary.into_iter().filter(|&x| x != clock && x != reset).collect();
+        Some(Self { words, reset, enables })
+    }
+
+    pub fn sample(&self, f: &Logic, set: &[(&Register, usize)], admit: bool) -> Res<Vec<bool>> {
+        let mut m = vec![false; f.operations().len()];
+        if admit {
+            for &x in &self.enables { m[x as usize] = true; }
+        }
+        for &(r, value) in set {
+            for (j, bit) in r.q.iter().enumerate() {
+                m[bit.one as usize] = j < usize::BITS as usize && (value >> j) & 1 != 0;
+            }
+        }
+        f.replay(&mut m, &[])?;
+        Ok(m)
+    }
+}
+
+impl Register {
+    pub fn reads(&self, m: &[bool], value: usize) -> bool {
+        self.d.iter().enumerate().all(|(j,b)| {
+            crate::sat::holds(m, b.one) == (j < usize::BITS as usize && (value >> j) & 1 != 0)
+        })
+    }
+}
+
+// Refuse ambiguous roles. A name or a traversal order must never break a tie.
+pub(crate) fn unique<T>(mut choices: impl Iterator<Item = T>) -> Option<T> {
+    let first = choices.next()?;
+    choices.next().is_none().then_some(first)
+}
+
+fn tree_roles<'a>(f: &Logic, view: &'a Transition) -> Res<Option<[&'a Register; 12]>> {
+    let scalar: Vec<_> = view.words.iter().filter(|(k,r)| !k.contains('[') && r.explicit)
+        .map(|(_,r)| r).collect();
+    let mut reset = vec![false; f.operations().len()];
+    reset[view.reset as usize] = true;
+    f.replay(&mut reset, &[])?;
+    // Pointer slots reset to the null pointer. Payload words may have
+    // exactly the same packed width, but do not share this transition.
+    let pointers = |r: &&Register| r.d.iter().all(|b| crate::sat::holds(&reset,b.one));
+    let width = unique((3..=5).filter(|w| {
+        let bits = (1usize << (w-1)) * w;
+        scalar.iter().copied().filter(pointers).filter(|r| r.q.len() == bits).count() == 3
+    }));
+    let Some(w) = width else { return Ok(None) };
+    let bits = (1usize << (w-1)) * w;
+    let candidates = |n| scalar.iter().copied().filter(move |r| r.q.len() == n);
+    let Some(done) = unique(candidates(1)) else { return Ok(None) };
+    let init = view.sample(f, &[], true)?;
+    let Some(top) = unique(candidates(2).filter(|r| r.reads(&init, 1))) else { return Ok(None) };
+    let start = view.sample(f, &[(top,1)], false)?;
+    let walk = view.sample(f, &[(top,2)], false)?;
+    let controls = || scalar.iter().copied().filter(|r| (2..=3).contains(&r.q.len()) && r.q != top.q);
+    let Some(build) = unique(controls().filter(|r| !r.reads(&start,0) && r.reads(&walk,0)))
+        else { return Ok(None) };
+    let Some(sort) = unique(controls().filter(|r| !r.reads(&walk,0) && r.reads(&start,0)))
+        else { return Ok(None) };
+
+    // During traversal a stack write uses its pointer. The current
+    // node is the pointer whose successor reads that stack.
+    let mut stacks = Vec::new();
+    let mut children = Vec::new();
+    for mem in candidates(bits).filter(pointers) {
+        if f.cone_intersects(&mem.d, &sort.q) { stacks.push(mem); }
+        else { children.push(mem); }
+    }
+    let ([stack], [left,right]) = (stacks.as_slice(),children.as_slice()) else {
+        return Ok(None);
+    };
+    let addresses = || candidates(w).filter(|r| r.q != build.q && r.q != sort.q);
+    let Some(node) = unique(addresses().filter(|r| f.cone_intersects(&r.d,&stack.q)))
+        else { return Ok(None) };
+    let Some(sp) = unique(addresses().filter(|r| r.q != node.q && f.cone_intersects(&stack.d,&r.q)))
+        else { return Ok(None) };
+    let Some(root) = unique(addresses().filter(|r| r.q != node.q && r.reads(&reset,(1<<w)-1)))
+        else { return Ok(None) };
+    // The allocation and input counters are constrained equal in the
+    // invariant. Identify both by their build-phase update dependencies.
+    let pair: Vec<_> = addresses().filter(|r| r.q != root.q && r.q != node.q && r.q != sp.q
+        && f.cone_intersects(&r.d, &build.q) && !f.cone_intersects(&r.d,&sort.q)).collect();
+    let [a,b] = pair.as_slice() else { return Ok(None) };
+    let allocates = |r: &Register| {
+        f.cone_intersects(&left.d, &r.q) || f.cone_intersects(&right.d, &r.q)
+    };
+    let (nf, idx) = match (allocates(a), allocates(b)) {
+        (true, false) => (*a, *b),
+        (false, true) => (*b, *a),
+        _ => return Ok(None),
+    };
+    Ok(Some([top,build,sort,nf,idx,root,node,sp,left,right,stack,done]))
+}
+
 pub(crate) fn ordered_tree(
-    f: &Logic,
-    p: &Pins,
-    out: &Pins,
-    base: Lit,
-    deadline: Instant,
+    f: &Logic, p: &Pins, out: &Pins, base: Lit, deadline: Instant,
+) -> Res<Option<Lit>> {
+    let Some(view) = Transition::read(f,p,out) else { return Ok(None) };
+    let Some(roles) = tree_roles(f, &view)? else { return Ok(None) };
+    check_tree(f, roles, base, deadline)
+}
+
+pub(crate) fn check_tree(
+    f: &Logic, roles: [&Register; 12], base: Lit, deadline: Instant,
 ) -> Res<Option<Lit>> {
     use crate::logic::number;
-    if !p.contains_key("q_next_free_node_0") {
-        return Ok(None);
-    }
-    let key = |name: &str| -> Word {
-        (0..)
-            .map_while(|j| p.get(&format!("q_{name}_{j}")).copied().map(Bit::bool))
-            .collect()
-    };
-    let width = key("sp").len();
-    if !(3..=5).contains(&width) {
-        return Ok(None);
-    }
-    let n = 1usize << (width - 1);
-    let null = 2 * n - 1;
-    let bw = key("build_state").len();
-    if !(2..=3).contains(&bw) {
-        return Ok(None);
-    }
-    let sw = key("sort_state").len();
-    if !(2..=3).contains(&sw) {
-        return Ok(None);
-    }
-    let (Some(clk), Some(rst)) = (p.get("i_clk_0"), p.get("i_reset_0")) else {
-        return Ok(None);
-    };
-    if out.get("e0_event:0:true_0") != Some(clk)
-        || out.get("e0_event:1:true_0") != Some(rst)
-        || out.keys().any(|k| {
-            k.starts_with('e')
-                && !(k.starts_with("e0_next:")
-                    || k == "e0_event:0:true_0"
-                    || k == "e0_event:1:true_0")
-        })
-    {
-        return Ok(None);
-    }
+    let width = roles[7].q.len();
+    if !(3..=5).contains(&width) { return Ok(None); }
+    let n = 1usize << (width-1);
+    let null = 2*n-1;
+    let bw = roles[1].q.len();
+    let sw = roles[2].q.len();
+    if !(2..=3).contains(&bw) || !(2..=3).contains(&sw) { return Ok(None); }
     let mut old = Vec::new();
     let mut new = Vec::new();
     let mut vars = HashSet::new();
-    for (name, len) in [
-        ("top_state", 2),
-        ("build_state", bw),
-        ("sort_state", sw),
-        ("next_free_node", width),
-        ("input_index", width),
-        ("root", width),
-        ("current_node", width),
-        ("sp", width),
-        ("left_child", n * width),
-        ("right_child", n * width),
-        ("stack", n * width),
-        ("done", 1),
-    ] {
-        let q = key(name);
-        if q.len() != len {
+    for (reg,len) in roles.into_iter().zip([2,bw,sw,width,width,width,width,width,
+                                          n*width,n*width,n*width,1]) {
+        if !reg.explicit || reg.q.len() != len || reg.d.len() != len
+            || !reg.q.iter().all(|b| vars.insert(b.one)) {
             return Ok(None);
         }
-        let mut d = Vec::new();
-        for (j, b) in q.iter().enumerate() {
-            if b.one <= 1
-                || !matches!(f.operations()[b.one as usize], crate::logic::Op::Input)
-                || !vars.insert(b.one)
-            {
-                return Ok(None);
-            }
-            let Some(&next) = out.get(&format!("e0_next:{name}_{j}")) else {
-                return Ok(None);
-            };
-            if out.get(&format!("d_{name}_{j}")) != Some(&next) {
-                return Ok(None);
-            }
-            d.push(Bit::bool(next));
-        }
-        old.push(q);
-        new.push(d);
+        old.push(reg.q.clone());
+        new.push(reg.d.clone());
     }
     // Determine which traversal and insert phases to propose by probing
     // one transition. Closure, not these examples, decides admissibility.
@@ -1145,8 +1237,12 @@ pub(crate) fn ordered_tree(
                 m[x.one as usize] = k >> i & 1 != 0;
             }
         }
-        for x in &old[9][..width] {
-            m[x.one as usize] = true;
+        // Child tables are interchangeable. Probe a leaf independent
+        // of which of the two tables is visited first.
+        for children in &old[8..10] {
+            for x in &children[..width] {
+                m[x.one as usize] = true;
+            }
         }
         f.replay(&mut m, &[])?;
         Ok(new
@@ -1949,7 +2045,7 @@ pub(crate) fn run(
                 0,
                 &validity.iter().map(|&x| -x).collect::<Vec<_>>(),
             );
-            match verify.split(f, inputs, deadline)? {
+            match verify.split(f, inputs, outputs, deadline)? {
                 Answer::Unsat => (),
                 Answer::Open => {
                     println!("s UNKNOWN");
@@ -2014,7 +2110,7 @@ pub(crate) fn run(
         };
         validity.add("reference", 0, &undef.keys().copied().collect::<Vec<_>>());
         let _timer = crate::profile::group("reference_defined");
-        match validity.reference(f, inputs, &[], deadline)? {
+        match validity.reference(f, inputs, outputs, &[], deadline)? {
             Answer::Unsat => undef.clear(),
             Answer::Open => {
                 println!("s UNKNOWN");
@@ -2038,7 +2134,7 @@ pub(crate) fn run(
     }
     drop(compare);
     let _solve = crate::profile::group("reference_solve");
-    let result = groups.reference(f, inputs, &net.split_word, deadline)?;
+    let result = groups.reference(f, inputs, outputs, &net.split_word, deadline)?;
     println!("c relation inputs={port_in} outputs={port_out} state={} private={} processes={} bits={} groups={} sat={} exhaustive={} algebra={} products={} sums={} skipped={} undefined={} decoders={}",used.len(),inputs.len()-port_in-used.len(),bound.len(),groups.total,groups.groups,groups.sat,groups.exhaustive,groups.algebra,net.products,net.sums,net.skipped,undef.len(),net.decoders);
     match result {
         Answer::Sat(model) => {

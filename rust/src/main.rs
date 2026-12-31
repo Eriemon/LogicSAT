@@ -135,7 +135,7 @@ fn execute(args: Vec<String>) -> Res<bool> {
         ("eqy", _) => vec![script::job(&args[1..])?],
         ("-p", 2) => script::yosys(&args[1])?,
         ("-s", 2) => script::yosys(&fs::read_to_string(&args[1]).map_err(|e| e.to_string())?)?,
-        _ => vec![equiv::Plan::parse(&args)?],
+        _ => return evaluate(equiv::Plan::parse(&args)?),
     };
     for plan in plans {
         if !evaluate(plan)? {

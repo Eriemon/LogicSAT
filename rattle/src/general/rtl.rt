@@ -74,39 +74,126 @@ pub struct Module {
     pub functions: BTreeMap<String, (Range, Vec<Decl>, Action, bool)>,
 }
 
+// Comments and attribute delimiters inside strings or escaped identifiers
+// are data. Use the same byte boundary in preprocessing and tokenization.
+fn protected_len(s: &str) -> Res<usize> {
+    if s.starts_with('\\') {
+        return Ok(s.bytes().take_while(|b| !b.is_ascii_whitespace()).count());
+    }
+    let mut escape = false;
+    for (i, b) in s.bytes().enumerate().skip(1) {
+        if b == b'"' && !escape {
+            return Ok(i + 1);
+        }
+        escape = b == b'\\' && !escape;
+    }
+    Err("unterminated string".into())
+}
+
+// A comment inside an attribute has the same lexical priority as a
+// comment between tokens. Its contents never form fields or delimiters.
+fn attributes<'a>(text: &'a str, out: &mut String) -> Res<&'a str> {
+    // Record flags once, and preserve all init assignments in input order.
+    let mut flags = 0u8;
+    let mut init = String::new();
+    let mut field = String::new();
+    let mut closing = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\\' => i += protected_len(&text[i..])?,
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => {
+                field.push_str(&text[start..i]);
+                field.push(' ');
+                let after = &text[i + 2..];
+                let tail = if bytes[i + 1] == b'/' {
+                    after.split_once('\n').map_or("", |(_, tail)| tail)
+                } else {
+                    after.split_once("*/").ok_or("unclosed comment")?.1
+                };
+                i = text.len() - tail.len();
+                start = i;
+            }
+            b'(' | b'[' | b'{' => {
+                closing.push(match bytes[i] {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                });
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                if closing.pop() != Some(bytes[i]) {
+                    return Err("unbalanced attribute expression".into());
+                }
+                i += 1;
+            }
+            b',' | b'*' if closing.is_empty()
+                && (bytes[i] == b',' || bytes.get(i + 1) == Some(&b')')) => {
+                // Borrow ordinary fields. Only comments require joining fragments.
+                let part = if field.is_empty() {
+                    &text[start..i]
+                } else {
+                    field.push_str(&text[start..i]);
+                    field.as_str()
+                };
+                match part.trim() {
+                    "full_case" => flags |= 1,
+                    "anyconst" => flags |= 2,
+                    "anyseq" => flags |= 4,
+                    "anyinit" => flags |= 8,
+                    "blackbox" => flags |= 16,
+                    _ => {
+                        if let Some((key, value)) = part.split_once('=') {
+                            if key.trim() == "init" {
+                                init.push_str(" $init_attr (");
+                                init.push_str(value);
+                                init.push_str(") ");
+                            }
+                        }
+                    }
+                }
+                if bytes[i] == b'*' {
+                    if flags & 1 != 0 { out.push_str(" $full_case "); }
+                    out.push_str(&init);
+                    if flags & 2 != 0 { out.push_str(" $anyconst_attr "); }
+                    if flags & 4 != 0 { out.push_str(" $anyseq_attr "); }
+                    if flags & 8 != 0 { out.push_str(" $anyinit_attr "); }
+                    if flags & 16 != 0 { out.push_str(" $blackbox_attr "); }
+                    out.push(' ');
+                    return Ok(&text[i+2..]);
+                }
+                field.clear();
+                i += 1;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    Err("unclosed attribute".into())
+}
+
 fn uncomment(text: &str) -> Res<String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
-        if rest.starts_with("//") {
+        if matches!(rest.as_bytes()[0], b'"' | b'\\') {
+            let end = protected_len(rest)?;
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        } else if rest.starts_with("//") {
             rest = rest.split_once('\n').map_or("", |(_, tail)| tail);
             out.push('\n');
         } else if rest.starts_with("/*") {
             rest = rest[2..].split_once("*/").ok_or("unclosed comment")?.1;
             out.push(' ');
         } else if rest.starts_with("(*") && !rest[2..].trim_start().starts_with(')') {
-            let (attr, tail) = rest[2..].split_once("*)").ok_or("unclosed attribute")?;
-            rest = tail;
-            if attr.split(',').any(|part| part.trim() == "full_case") {
-                out.push_str(" $full_case ");
-            }
-            for field in attr.split(',') {
-                if let Some((key, value)) = field.split_once('=') {
-                    if key.trim() == "init" {
-                        out.push_str(&format!(" $init_attr ({value}) "));
-                    }
-                }
-            }
-            for symbol in ["anyconst", "anyseq", "anyinit", "blackbox"] {
-                if attr.split(',').any(|p| p.trim() == symbol) {
-                    out.push_str(&format!(" ${symbol}_attr "));
-                }
-            }
-            out.push(' ');
+            rest = attributes(&rest[2..], &mut out)?;
         } else {
-            // Both possible delimiters are ASCII, so the split is a UTF-8
+            // All possible delimiters are ASCII, so the split is a UTF-8
             // boundary. Consume at least one byte for an ordinary '/' or '('.
-            let end = rest.as_bytes().iter().position(|&b| b == b'/' || b == b'(')
+            let end = rest.as_bytes().iter().position(|&b| matches!(b, b'/' | b'(' | b'"' | b'\\'))
                 .map_or(rest.len(), |pos| pos.max(1));
             out.push_str(&rest[..end]);
             rest = &rest[end..];
@@ -150,28 +237,12 @@ fn lex_into(text: &str, tokens: &mut Vec<String>) -> Res<()> {
         if !first.is_ascii() {
             return Err("non-ASCII token".into());
         }
-        let n = if first == b'"' {
-            let mut quoted = true;
-            let mut end = 0;
-            let mut escape = false;
-            for (i, b) in s.bytes().enumerate().skip(1) {
-                if !escape && b == b'"' {
-                    quoted = false;
-                    end = i + 1;
-                    break;
-                }
-                escape = !escape && b == b'\\';
-            }
-            if quoted {
-                return Err("unterminated string".into());
-            }
-            end
+        let n = if matches!(first, b'"' | b'\\') {
+            protected_len(s)?
         } else if first.is_ascii_alphanumeric() || b"_'$".contains(&first) {
             s.bytes()
                 .take_while(|ch| ch.is_ascii_alphanumeric() || b"_'$".contains(ch))
                 .count()
-        } else if first == b'\\' {
-            s.bytes().take_while(|ch| !ch.is_ascii_whitespace()).count()
         } else {
             match s.as_bytes() {
                 [b'=' | b'!', b'=', b'=', ..] | [b'<', b'<', b'<', ..]
@@ -205,11 +276,97 @@ fn lex_into(text: &str, tokens: &mut Vec<String>) -> Res<()> {
             tokens.push(token.to_owned());
         }
         s = &s[end..];
-        if s.as_bytes().first().is_some_and(|b| b.is_ascii_whitespace() || !b.is_ascii()) {
+        // trim_start also accepts vertical tab. Only skip it for visible ASCII.
+        if s.as_bytes().first().is_some_and(|b| *b <= b' ' || !b.is_ascii()) {
             s = s.trim_start();
         }
     }
     Ok(())
+}
+
+// Only the first matching arm of an enabled conditional is live.
+fn select_arm(parent: bool, taken: bool, matches: bool) -> (bool, bool) {
+    (parent && !taken && matches, taken || matches)
+}
+
+fn macro_word(bytes: &[u8]) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if !((b'a' <= c && c <= b'z') || (b'A' <= c && c <= b'Z')
+            || (b'0' <= c && c <= b'9') || c == b'_' || c == b'$')
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+// Return the byte boundary of the next ordinary span or conditional.
+// Never copy a whole source unit to split an inline directive.
+fn segment_end(line: &str) -> Res<usize> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\\') {
+            i += protected_len(&line[i..])?;
+        } else if bytes[i] == b'`' {
+            let from = i;
+            i += 1;
+            i += macro_word(&bytes[i..]);
+            let directive = &line[from..i];
+            if directive == "`define" {
+                // A definition owns all remaining tokens on its logical line.
+                return Ok(bytes.len());
+            }
+            if matches!(directive, "`ifdef" | "`ifndef" | "`elsif" | "`else" | "`endif") {
+                if from != 0 {
+                    return Ok(from);
+                }
+                if !matches!(directive, "`else" | "`endif") {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i == bytes.len() || !(bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                        return Err("expected macro identifier".into());
+                    }
+                    i += macro_word(&bytes[i..]);
+                }
+                return Ok(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(i)
+}
+
+// Run after attribute expansion so quoted initializers follow the same
+// continuation rule as ordinary strings. All boundaries are ASCII.
+fn logical_lines(text: &str) -> Res<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix("\\\n").or_else(|| rest.strip_prefix("\\\r\n")) {
+            out.push(' ');
+            rest = tail;
+        } else if matches!(rest.as_bytes()[0], b'"' | b'\\') {
+            let n = protected_len(rest)?;
+            let token = &rest[..n];
+            if token.starts_with('"') && token.contains('\n') {
+                out.push_str(&token.replace("\\\r\n", "").replace("\\\n", ""));
+            } else {
+                out.push_str(token);
+            }
+            rest = &rest[n..];
+        } else {
+            let n = rest.as_bytes().iter().position(|c| matches!(*c, b'"' | b'\\')).unwrap_or(rest.len());
+            out.push_str(&rest[..n]);
+            rest = &rest[n..];
+        }
+    }
+    Ok(out)
 }
 
 // No implicit include search or command execution.
@@ -223,34 +380,55 @@ pub(crate) fn unit(
         return Err("include depth".into());
     }
     let mut output = vec![];
-    let mut enabled = vec![true];
+    let mut active = true;
+    let mut branches = Vec::new();
     let mut text = uncomment(src)?;
     if text.contains('\\') {
-        text = text.replace("\\\r\n", " ").replace("\\\n", " ");
+        text = logical_lines(&text)?;
     }
     output.reserve((text.len() / 5).min(4096));
-    for line in text.lines().map(str::trim) {
+    let mut lines = text.lines();
+    let mut pending = "";
+    loop {
+        let line = if pending.is_empty() {
+            let Some(next) = lines.next() else { break };
+            next.trim()
+        } else {
+            pending
+        };
+        pending = "";
         if !line.contains('`') {
-            if *enabled.last().unwrap() {
+            if active {
                 lex_into(line, &mut output)?;
                 if output.len() > 600_000 { return Err("source token limit".into()); }
             }
             continue;
         }
+        let end = segment_end(line)?;
+        pending = line[end..].trim_start();
+        let line = line[..end].trim_end();
         let mut fields = line.split_whitespace();
         let Some(key) = fields.next() else { continue };
-        let active = *enabled.last().unwrap();
         match key {
             "`ifdef" | "`ifndef" => {
                 let present = macros.contains_key(fields.next().ok_or("missing macro name")?);
-                enabled.push(active && (present == (key == "`ifdef")));
+                let (live, taken) = select_arm(active, false, present == (key == "`ifdef"));
+                branches.push((active, taken, false));
+                active = live;
             }
-            "`else" if enabled.len() > 1 => {
-                let k = enabled.len() - 1;
-                enabled[k] = enabled[k - 1] && !enabled[k];
+            "`elsif" | "`else" => {
+                let (parent, taken, closed) = branches.last_mut().ok_or("unmatched conditional")?;
+                if *closed {
+                    return Err("conditional arm after else".into());
+                }
+                *closed = key == "`else";
+                let matches = *closed || macros.contains_key(fields.next().ok_or("missing macro name")?);
+                let (live, seen) = select_arm(*parent, *taken, matches);
+                *taken = seen;
+                active = live;
             }
-            "`endif" if enabled.len() > 1 => {
-                enabled.pop();
+            "`endif" => {
+                active = branches.pop().ok_or("unmatched endif")?.0;
             }
             _ if !active => {}
             "`default_nettype" | "`resetall" => {
@@ -266,10 +444,12 @@ pub(crate) fn unit(
             }
             "`timescale" | "`celldefine" | "`endcelldefine" => {}
             "`include" => {
-                let path = fields
-                    .next()
-                    .ok_or("expected include name")?
-                    .trim_matches('"');
+                let arg = line[key.len()..].trim_start();
+                let quoted = arg.strip_prefix('"').ok_or("expected quoted include name")?;
+                let (path, tail) = quoted.split_once('"').ok_or("unterminated include name")?;
+                if !tail.trim().is_empty() {
+                    return Err("unexpected text after include name".into());
+                }
                 let body = names
                     .get(path)
                     .ok_or_else(|| format!("missing header {path}"))?;
@@ -282,7 +462,9 @@ pub(crate) fn unit(
                     let (parameters, body) = tail.split_once(')').ok_or("macro arguments")?;
                     macros.insert(base.to_owned(), format!("@params({parameters}) {body}"));
                 } else {
-                    macros.insert(name.to_owned(), fields.collect::<Vec<_>>().join(" "));
+                    // Preserve spaces inside quoted strings in the replacement text.
+                    let tail = line[key.len()..].trim_start();
+                    macros.insert(name.to_owned(), tail[name.len()..].trim_start().to_owned());
                 }
             }
             "`undef" => {
@@ -386,7 +568,7 @@ pub(crate) fn unit(
             return Err("source token limit".into());
         }
     }
-    if enabled.len() != 1 {
+    if !branches.is_empty() {
         return Err("unterminated conditional".into());
     }
     Ok(output)
@@ -1217,7 +1399,7 @@ impl Reader {
                 // Uniform sized literals already give the same type pairwise.
                 let mut labels = arms.iter().flat_map(|(items, _)| items);
                 let sized = |e: &Expr| match e {
-                    Expr::Id(raw) if raw.parse::<u32>().is_ok() => Some((32, true)),
+                    Expr::Id(raw) if raw.parse::<i32>().is_ok() => Some((32, true)),
                     Expr::Id(raw) => raw.split_once('\'').and_then(|(w, digits)| {
                         Some((w.parse::<usize>().ok()?, digits.starts_with(['s', 'S'])))
                     }),
@@ -1307,6 +1489,8 @@ impl Reader {
             "for" => {
                 self.pop()?;
                 self.expect("(")?;
+                let local = matches!(self.peek(), "int" | "integer");
+                let scope = self.i;
                 if matches!(self.peek(), "genvar" | "int" | "integer") {
                     self.pop()?;
                 }
@@ -1349,14 +1533,21 @@ impl Reader {
                 } else {
                     None
                 };
-                Ok(Action::Loop(
-                    id,
+                let mut action = Action::Loop(
+                    id.clone(),
                     start,
                     test,
                     step,
                     Box::new(self.statement()?),
                     label,
-                ))
+                );
+                // Bind the loop-local integer before outer scopes are renamed.
+                // A nested local has already received its own distinct name.
+                if local {
+                    let bound = format!("{id}#loop{scope}");
+                    crate::general::hierarchy::statement(&mut action, &BTreeMap::from([(id, bound)]));
+                }
+                Ok(action)
             }
             "xor" | "and" | "or" | "nand" | "nor" | "xnor" | "not" | "buf" => {
                 let op = self.pop()?;

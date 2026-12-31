@@ -1,5 +1,9 @@
 # rust/src/main.rs
 
+## v1.3.0
+
+`execute` 对普通单计划命令直接解析并调用 `evaluate`，保留成功、反例和错误三种返回。批量脚本仍逐项执行并在第一个失败处停止。`--version` 继续取 Cargo 的包版本。
+
 入口注册 [counterexample](counterexample.md)。`equiv` 和带证明目标的 `sat` 仍由 `equiv::run` 统一处理，最短反例和导出波形不需要新的命令行参数。单文件运行不依赖外部 SAT 程序。
 
 `main` 只读取本次调用的参数。`execute` 对帮助、独立 DIMACS、证明复核、直接 RTL、Yosys 脚本和 EQY 配置分别分派。DIMACS 从文本创建变量域和子句。RTL 两侧分别解析模块库、连接层次和展开，再在同一逻辑图中构造指定的查询，避免把两侧无关的名称当成共享状态。

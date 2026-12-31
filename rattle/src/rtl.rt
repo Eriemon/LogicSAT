@@ -26,6 +26,31 @@ pub fn macro_name(s: &str) -> bool {
     id(s) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+// Only LF terminates a line comment. Its byte cannot be part of a
+// multibyte character, so the following position is a UTF-8 boundary.
+fn after_comment(s: &str) -> &str {
+    use core::simd::prelude::{SimdPartialEq, u8x32};
+    let bytes = s.as_bytes();
+    let mut i = 2;
+    loop {
+        while bytes.len() - i >= 32 {
+            let block = u8x32::from_slice(&bytes[i..i+32]);
+            let hits = block.simd_eq(u8x32::splat(b'\n')).to_bitmask();
+            if hits != 0 {
+                i += hits.trailing_zeros() as usize;
+                break;
+            }
+            i += 32;
+        }
+        while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+        if bytes.len() - i < 2 || bytes[i] != b'/' || bytes[i+1] != b'/' {
+            return &s[i..];
+        }
+        i += 2;
+    }
+}
+
 fn lex<'a>(text: &'a str, top: &str, defined: Option<&str>) -> Res<Vec<&'a str>> {
     let mut t = Vec::with_capacity((text.len() / 4).min(1024));
     let mut name_next = false;
@@ -47,9 +72,16 @@ fn lex<'a>(text: &'a str, top: &str, defined: Option<&str>) -> Res<Vec<&'a str>>
             continue;
         }
         if b == b'/' {
-            if s.starts_with("//") { s = s.split_once('\n').map_or("", |p| p.1); continue; }
+            if s.as_bytes().get(1) == Some(&b'/') { s = after_comment(s); continue; }
             if s.starts_with("/*") { s = s[2..].split_once("*/").ok_or("open comment")?.1; continue; }
         }
+        // Keep the general front end's distinction between @(*) and
+        // an attribute, including when comments would change token adjacency.
+        if b == b'(' && s.starts_with("(*") && !s[2..].trim_start().starts_with(')') {
+            return Err("use general attribute parsing".into());
+        }
+        // Only the general lexer can distinguish delimiters in protected tokens.
+        if b == b'"' || b == b'\\' { return Err("use general tokenization".into()); }
         if b == 96 {
             let (line, tail) = s.split_once('\n').unwrap_or((s, ""));
             match line.trim() {
@@ -72,9 +104,24 @@ fn lex<'a>(text: &'a str, top: &str, defined: Option<&str>) -> Res<Vec<&'a str>>
         if !selected && !name_next && b != b'm' {
             let bytes = s.as_bytes();
             let mut pos = 1;
+            // Advance only through ordinary ASCII. Stop at the first byte
+            // needing the scalar comment, directive or identifier checks.
             while pos < bytes.len() {
+                if bytes.len() - pos >= 32 {
+                    use core::simd::prelude::{SimdPartialEq, SimdPartialOrd, u8x32};
+                    let chunk = u8x32::from_slice(&bytes[pos..pos + 32]);
+                    let mask = chunk.simd_eq(u8x32::splat(b'm'))
+                        | chunk.simd_eq(u8x32::splat(b'/'))
+                        | chunk.simd_eq(u8x32::splat(b'"'))
+                        | chunk.simd_eq(u8x32::splat(b'\\'))
+                        | chunk.simd_eq(u8x32::splat(96))
+                        | chunk.simd_ge(u8x32::splat(128));
+                    let hits = mask.to_bitmask();
+                    if hits == 0 { pos += 32; continue; }
+                    pos += hits.trailing_zeros() as usize;
+                }
                 let c = bytes[pos];
-                if !c.is_ascii() || c == b'/' || c == 96 { break; }
+                if !c.is_ascii() || matches!(c, b'/' | b'"' | b'\\' | 96) { break; }
                 if c == b'm' {
                     let prev = bytes[pos-1];
                     if !prev.is_ascii_alphanumeric() && prev != b'_' && prev != b'\'' { break; }
@@ -125,6 +172,7 @@ fn lex<'a>(text: &'a str, top: &str, defined: Option<&str>) -> Res<Vec<&'a str>>
         s = &s[n..];
     }
     if conditional { return Err("open conditional".into()); }
+    if name_next { return Err("missing module name".into()); }
     if !found { return Err("missing top".into()); }
     if selected { return Err("missing endmodule".into()); }
     Ok(t)
@@ -381,7 +429,7 @@ impl<'a> Design<'a> {
         p.i = self.body;
         p.clock = self.clock;
         while p.i < p.t.len() { p.item(false)?; }
-        if p.g.witness(p.invalid)?.is_some() { return Err("possible out-of-bounds read".into()); }
+        if p.invalid != 0 && p.g.witness(p.invalid)?.is_some() { return Err("possible out-of-bounds read".into()); }
         let mut out = Vec::with_capacity(self.outputs.len());
         let mut next = Vec::with_capacity(q.len());
         for mut v in p.vars {
@@ -939,8 +987,23 @@ impl<'a, 'b> Parser<'a, 'b> {
         let count = self.vars[k].count;
         let mut offsets = if self.vars[k].array {
             self.eat("[")?;
+            // Only consume a complete single-token address. Keep slices
+            // and a second dimension on the full expression path.
+            if self.t.get(self.i + 1) == Some(&"]") && self.t.get(self.i + 2) != Some(&"[") {
+                if let Some((row, _)) = self.static_part(count) {
+                    return Ok((n, Parts::Fixed(row * n)));
+                }
+            }
             let addr = self.expression(0)?;
             self.eat("]")?;
+            // A constant in-range address selects exactly one entire row.
+            // Do not allocate the single (offset, true) guard.
+            if self.peek() != "[" {
+                if let Some(row) = value(&addr) {
+                    if row >= count { return Err("index outside range".into()); }
+                    return Ok((n, Parts::Fixed(row * n)));
+                }
+            }
             let mut rows = self.indices(&addr, count, read)?;
             for (a, _) in &mut rows { *a *= n; }
             if !self.take("[") { return Ok((n, Parts::Guarded(rows))); }
@@ -1088,6 +1151,32 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
     }
 
+    // A flat case with the same whole-word assignment in every arm
+    // leaves every other signal unchanged. Ambiguous syntax uses full snapshots.
+    #[inline(never)]
+    fn case_destination(&self) -> Option<usize> {
+        let mut target: Option<&str> = None;
+        let mut i = self.i;
+        while i < self.t.len() {
+            match self.t[i] {
+                "endcase" => return target.and_then(|name| self.lookup(name)),
+                "case" | "begin" | "if" | "for" => return None,
+                "default" if self.t.get(i+1) != Some(&":") => return None,
+                ":" => {
+                    let name = *self.t.get(i+1)?;
+                    if !id(name) || !matches!(self.t.get(i+2).copied(), Some("=" | "<=")) {
+                        return None;
+                    }
+                    if target.is_some_and(|previous| previous != name) { return None; }
+                    target = Some(name);
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
     fn stmt(&mut self) -> Res<()> {
         self.steps += 1;
         if self.steps > 100000 { return Err("statement limit".into()); }
@@ -1128,8 +1217,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             let x = selector.eval(self.g, 0);
             self.eat(")")?;
             let parent = self.guard;
+            let destination = self.case_destination();
+            let mut signals = Vec::new();
             let mut cases = Vec::new();
             let mut seen = 0;
+            let mut largest = None;
             while self.peek() != "default" && self.peek() != "endcase" {
                 let mut item = self.expr(1)?;
                 // The comparison width reaches the operands before arithmetic.
@@ -1141,38 +1233,64 @@ impl<'a, 'b> Parser<'a, 'b> {
                     return Err("ambiguous case extension".into());
                 }
                 let label = item.eval(self.g, x.len());
-                if value(&label).is_none() { return Err("nonconstant case label".into()); }
+                let key_value = value(&label).ok_or("nonconstant case label")?;
                 self.eat(":")?;
-                let match_bit = if x.len() == label.len() {
-                    self.g.diff(&x, &label) ^ 1
+                // value() has checked every label bit. For a constant bit b,
+                // equality to a graph edge x is x XOR (1 XOR b).
+                let mut match_bit = 1;
+                for (i, &bit) in label.iter().enumerate() {
+                    let edge = x.get(i).copied().unwrap_or(0);
+                    match_bit = self.g.and(match_bit, edge ^ (1 ^ bit));
+                }
+                // A new maximum cannot equal any earlier unsigned label.
+                // Keep priority masking for ties and nonmonotone arms.
+                let active = if largest.is_some_and(|old| key_value <= old) {
+                    self.g.and(match_bit, seen ^ 1)
                 } else {
-                    let mut key = x.clone();
-                    key.resize(label.len(), 0);
-                    self.g.diff(&key, &label) ^ 1
+                    largest = Some(key_value);
+                    match_bit
                 };
-                let active = self.g.and(match_bit, seen ^ 1);
                 seen = self.g.or(seen, match_bit);
                 self.guard = self.g.and(parent, active);
-                let before = self.vars.clone();
-                self.stmt()?;
-                cases.push((active, std::mem::replace(&mut self.vars, before)));
+                if let Some(k) = destination {
+                    let before = self.vars[k].clone();
+                    self.stmt()?;
+                    signals.push((active, std::mem::replace(&mut self.vars[k], before)));
+                } else {
+                    let before = self.vars.clone();
+                    self.stmt()?;
+                    cases.push((active, std::mem::replace(&mut self.vars, before)));
+                }
             }
             if self.take("default") {
                 self.take(":");
                 self.guard = self.g.and(parent, seen ^ 1);
                 self.stmt()?;
-            } else if !self.sync && !cases.is_empty() && cases.iter().all(|(_, arm)| {
-                arm.iter().zip(&self.vars).all(|(after, prior)| after.driver != self.driver
-                    || (prior.driver == self.driver && !prior.bits.contains(&UNKNOWN)))
-            }) {
-                // An unmatched selector retains this process's preassignment.
             } else {
-                if self.g.witness(seen ^ 1)?.is_some() { return Err("incomplete case".into()); }
-                self.vars = cases.last().ok_or("empty case")?.1.clone();
+                let retains = |after: &Signal, prior: &Signal| after.driver != self.driver
+                    || (prior.driver == self.driver && !prior.bits.contains(&UNKNOWN));
+                let covered = if let Some(k) = destination {
+                    !signals.is_empty() && signals.iter().all(|(_, signal)| retains(signal, &self.vars[k]))
+                } else {
+                    !cases.is_empty() && cases.iter().all(|(_, arm)|
+                        arm.iter().zip(&self.vars).all(|(after, prior)| retains(after, prior)))
+                };
+                if self.sync || !covered {
+                    if self.g.witness(seen ^ 1)?.is_some() { return Err("incomplete case".into()); }
+                    if let Some(k) = destination {
+                        self.vars[k] = signals.last().ok_or("empty case")?.1.clone();
+                    } else {
+                        self.vars = cases.last().ok_or("empty case")?.1.clone();
+                    }
+                }
             }
             self.eat("endcase")?;
             self.guard = parent;
-            for (s, yes) in cases { self.merge(&yes, 0, s); }
+            if let Some(k) = destination {
+                for (s, yes) in signals { self.merge(std::slice::from_ref(&yes), k, s); }
+            } else {
+                for (s, yes) in cases { self.merge(&yes, 0, s); }
+            }
         } else if self.take("for") {
             let scope = self.vars.len();
             let (k, _, end) = self.loop_header("integer")?;

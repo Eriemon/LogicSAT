@@ -37,6 +37,15 @@ fn force(assigned: &mut [bool], trail: &mut Vec<Key>, l: Key) -> bool {
     true
 }
 
+#[inline]
+fn replacement(row: &[Key], assigned: &[bool]) -> usize {
+    let mut k = 2;
+    while k < row.len() && assigned[(row[k] ^ 1) as usize] {
+        k += 1;
+    }
+    k
+}
+
 impl Checker {
     pub fn new(n: usize, base: &[Clause]) -> Self {
         Self::from_rows(n, base.iter().map(Vec::as_slice))
@@ -123,42 +132,57 @@ impl Checker {
         while self.next < self.trail.len() {
             let l = self.trail[self.next];
             self.next += 1;
-            for &other in &self.binary.data[self.binary.span(l as usize)] {
+            if !self.propagate_binary(l) || !self.propagate_watched(l ^ 1) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn propagate_binary(&mut self, l: Key) -> bool {
+        let mut active = self.binary.span(l as usize);
+        while active.start < active.end {
+            let other = self.binary.data[active.start];
+            if !force(&mut self.assigned, &mut self.trail, other) {
+                return false;
+            }
+            active.start += 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn propagate_watched(&mut self, false_lit: Key) -> bool {
+        let event = false_lit as usize;
+        let mut active = self.watched.span(event);
+        while active.start < active.end {
+            let i = active.start;
+            let w = self.watched.data[i];
+            if self.assigned[w.blocker as usize] {
+                active.start += 1;
+                continue;
+            }
+            let row = &mut self.clauses[w.row as usize];
+            if row[0] == false_lit {
+                row.swap(0, 1);
+            }
+            debug_assert_eq!(row[1], false_lit);
+            let other = row[0];
+            self.watched.data[i].blocker = other;
+            if !self.assigned[other as usize] {
+                let k = replacement(row, &self.assigned);
+                if k < row.len() {
+                    row.swap(1, k);
+                    self.watched.relocate(event, i, row[1] as usize);
+                    active.end -= 1;
+                    continue;
+                }
                 if !force(&mut self.assigned, &mut self.trail, other) {
                     return false;
                 }
             }
-            let false_lit = l ^ 1;
-            let event = false_lit as usize;
-            let mut active = self.watched.span(event);
-            while active.start < active.end {
-                let i = active.start;
-                let w = self.watched.data[i];
-                if self.assigned[w.blocker as usize] {
-                    active.start += 1;
-                    continue;
-                }
-                let row = &mut self.clauses[w.row as usize];
-                if row[0] == false_lit {
-                    row.swap(0, 1);
-                }
-                debug_assert_eq!(row[1], false_lit);
-                let other = row[0];
-                self.watched.data[i].blocker = other;
-                if !self.assigned[other as usize] {
-                    if let Some(k) = (2..row.len()).find(|&j| !self.assigned[(row[j] ^ 1) as usize])
-                    {
-                        row.swap(1, k);
-                        self.watched.relocate(event, i, row[1] as usize);
-                        active.end -= 1;
-                        continue;
-                    }
-                    if !force(&mut self.assigned, &mut self.trail, other) {
-                        return false;
-                    }
-                }
-                active.start += 1;
-            }
+            active.start += 1;
         }
         true
     }

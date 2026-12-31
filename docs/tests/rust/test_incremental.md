@@ -78,3 +78,7 @@
 `watch_list_moves_keep_every_live_entry_across_growth_and_reset` 在六种大小之间交替，逐轮追加并移动 4,096 个条目。移动目标的分配可以改变整个数据区的地址。用独立的嵌套向量执行同样的尾项交换，逐段核对可见内容和顺序。变小再变大时旧范围不得重新出现。
 
 `independent_unit_scan_matches_watch_replay_after_rollbacks` 为不同变量数生成每行无重复变量的子句。每次临时推论都在全新赋值上用朴素算法扫描所有子句，直到单位传播稳定或冲突。将两个文字不同极性的推论结果与持续复用的实际 RUP 复核器逐项比较，覆盖可推导与不可推导、相反假设以及多次重启。扫描器不使用任何求解器观察表或其传播实现。
+
+## 归纳模板与分区的测试边界
+
+全保持夹具的寄存器在功能上不可区分。测试首先要求生产入口 `ordered_tree` 拒绝这种歧义。`tree_fixture` 单独给出已知的角色次序，仍经过 `Transition::read` 和 `check_tree`，检查原有的栈界、写入冲突、错误子指针与归纳守卫。它不计作生产入口命中。真实设计的成功识别、改名不变性和故障拒绝由 [外部进程测试](../benchmark/test_induction_roles.md) 验证。`reference` 的稀有事件夹具不含寄存器，传入空的后继表。

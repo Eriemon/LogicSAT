@@ -46,6 +46,15 @@ impl Graph {
         g
     }
 
+    // Match geometric growth: the sentinel and all earlier frames
+    // count toward the size of the vector after this append.
+    pub fn reserve_inputs(&mut self, count: usize) {
+        let nodes = (self.nodes.len() + count).next_power_of_two();
+        let lanes = (self.patterns.len() + count).next_power_of_two();
+        self.nodes.reserve(nodes - self.nodes.len());
+        self.patterns.reserve(lanes - self.patterns.len());
+    }
+
     pub fn input(&mut self) -> u32 {
         self.nodes.push((0, self.inputs as u32, 0));
         self.patterns.push(0);
@@ -200,11 +209,16 @@ impl Graph {
 
     // Expand only exact full-width sums. Atom IDs are assigned after
     // comparing the entire operand; equal hashes alone never suffice.
-    fn remember_sum(&mut self, sum: &[u32], x: &[u32], y: &[u32]) {
-        if self.terms.contains_key(sum) { return; }
-        let mut terms = Vec::new();
-        for operand in [x, y] {
-            if let Some(old) = self.terms.get(operand) {
+    fn remember_sum(&mut self, sum: &[u32], x: &[u32], y: &[u32], fresh: bool) {
+        // A deferred word contains newly allocated, nonempty input edges.
+        // A concrete word can alias a previously recorded sum.
+        if !fresh && self.terms.contains_key(sum) { return; }
+        // Each operand contributes either a complete term list or one atom.
+        let left = self.terms.get(x);
+        let right = self.terms.get(y);
+        let mut terms = Vec::with_capacity(left.map_or(1, |v| v.len()) + right.map_or(1, |v| v.len()));
+        for (operand, previous) in [(x, left), (y, right)] {
+            if let Some(old) = previous {
                 terms.extend_from_slice(old);
             } else {
                 let id = match self.atoms.get(operand) {
@@ -219,9 +233,55 @@ impl Graph {
             }
         }
         if terms.len() <= 64 {
-            terms.sort_unstable();
+            // Both source runs are sorted. Skip sorting only when the
+            // left run ends no later than the first term of the right run.
+            let cut = left.map_or(1, |v| v.len());
+            if cut != 0 && cut < terms.len() && terms[cut - 1] > terms[cut] {
+                terms.sort_unstable();
+            }
             self.terms.insert(sum.to_vec(), terms);
         }
+    }
+
+    // Reuse an exact full-width sum when the next operand is a single
+    // low bit. Reconstruct the original carry chain with that carry-in.
+    fn with_carry(&mut self, x: &[u32], y: &[u32]) -> Option<(Word, u32)> {
+        let n = x.len();
+        if n == 0 || n != y.len() { return None; }
+        let (word, mut carry) = if y[1..].iter().all(|&v| v == 0) {
+            (x, y[0])
+        } else if x[1..].iter().all(|&v| v == 0) {
+            (y, x[0])
+        } else { return None; };
+        let fuse = self.sums.last().is_some_and(|(prior, a, b, _)| {
+            prior.as_slice() == word && a.len() == n && b.len() == n
+                && b[1..].iter().any(|&v| v != 0) && a[1..].iter().any(|&v| v != 0)
+        });
+        if !fuse {
+            // All bits of the addend above bit zero are false. The
+            // outgoing carry at each position is just bit AND carry-in.
+            let mut result = Vec::with_capacity(n);
+            for &bit in word {
+                result.push(self.xor(bit, carry));
+                carry = self.and(bit, carry);
+            }
+            return Some((result, carry));
+        }
+        // The gate constructors below never inspect or modify sums.
+        let previous = self.sums.pop()?;
+        let mut word = Vec::with_capacity(n);
+        for (&left, &right) in previous.1.iter().zip(&previous.2) {
+            let p = self.xor(left, right);
+            word.push(self.xor(p, carry));
+            let generate = self.and(left, right);
+            let through = self.and(p, carry);
+            carry = self.or(generate, through);
+        }
+        // less() needs the carry of the SECOND modular addition only.
+        // Two n-bit operands and one bit cannot overflow twice.
+        let second = self.and(carry, previous.3 ^ 1);
+        self.sums.push(previous);
+        Some((word, second))
     }
 
     pub fn add(&mut self, x: &[u32], y: &[u32], sub: bool) -> Word {
@@ -238,49 +298,55 @@ impl Graph {
                     self.nodes.push((0, self.inputs as u32, 0));
                     self.inputs += 1;
                 }
-                self.remember_sum(&sum, x, y);
+                self.remember_sum(&sum, x, y, true);
                 // Addition commutes with reduction modulo 2^n. Keep the
                 // original width for uses that still need the guard bits.
                 let n = self.sum_width;
                 if n >= 8 && n < sum.len() {
-                    self.remember_sum(&sum[..n], &x[..n], &y[..n]);
+                    self.remember_sum(&sum[..n], &x[..n], &y[..n], true);
                 }
                 return sum;
             }
         }
-        let mut c = sub as u32;
-        let mut sum = Vec::with_capacity(x.len());
-        for (&a, &bit) in x.iter().zip(y) {
-            let b = bit ^ sub as u32;
-            let p = self.xor(a, b);
-            sum.push(self.xor(p, c));
-            // A subtraction carry is the complement of the outgoing borrow.
-            // Reuse a generate term already built by either circuit. Otherwise
-            // keep the propagate XOR shared with the difference bit.
-            if sub {
-                if sum.len() == x.len() { break; }
-                let inv = a ^ 1;
-                let generate = if self.unique.is_empty() {
-                    0
-                } else {
-                    self.unique[self.slot((1, inv.min(bit), inv.max(bit)))]
-                };
-                if generate != 0 {
-                    let propagate = self.or(inv, bit);
-                    let through = self.and(propagate, c ^ 1);
-                    c = self.or(generate * 2, through) ^ 1;
-                    continue;
+        let folded = if sub || self.defer_sums { None } else { self.with_carry(x, y) };
+        let (sum, c) = if let Some(pair) = folded {
+            pair
+        } else {
+            let mut c = sub as u32;
+            let mut sum = Vec::with_capacity(x.len());
+            for (&a, &bit) in x.iter().zip(y) {
+                let b = bit ^ sub as u32;
+                let p = self.xor(a, b);
+                sum.push(self.xor(p, c));
+                // A subtraction carry is the complement of the outgoing borrow.
+                // Reuse a generate term already built by either circuit. Otherwise
+                // keep the propagate XOR shared with the difference bit.
+                if sub {
+                    if sum.len() == x.len() { break; }
+                    let inv = a ^ 1;
+                    let generate = if self.unique.is_empty() {
+                        0
+                    } else {
+                        self.unique[self.slot((1, inv.min(bit), inv.max(bit)))]
+                    };
+                    if generate != 0 {
+                        let propagate = self.or(inv, bit);
+                        let through = self.and(propagate, c ^ 1);
+                        c = self.or(generate * 2, through) ^ 1;
+                        continue;
+                    }
                 }
+                // When p is false both inputs agree. Canonicalize their
+                // representative so a+b and b+a reuse the same carry chain.
+                c = self.mux(p, c, a.min(b));
             }
-            // When p is false both inputs agree. Canonicalize their
-            // representative so a+b and b+a reuse the same carry chain.
-            c = self.mux(p, c, a.min(b));
-        }
+            (sum, c)
+        };
         if !sub && sum != x && sum != y {
             if c > 1 || (x.len() >= 8 && sum.iter().any(|&b| b > 1)) {
                 self.sums.push((sum.clone(), x.to_vec(), y.to_vec(), c));
             }
-            if x.len() >= 8 { self.remember_sum(&sum, x, y); }
+            if x.len() >= 8 { self.remember_sum(&sum, x, y, false); }
         }
         sum
     }
@@ -303,20 +369,20 @@ impl Graph {
         let mut span = 1;
         while rows.len() > 1 {
             span *= 2;
-            let mut next = Vec::with_capacity(rows.len().div_ceil(2));
-            for (i, pair) in rows.chunks(2).enumerate() {
-                if pair.len() == 1 { next.push(pair[0].clone()); }
-                else {
-                    let mut sum = self.add(&pair[0], &pair[1], false);
-                    // Each subtree multiplies by a fragment below 2^end.
-                    let end = used_y.min((i + 1) * span);
-                    // Keep the full sum key in the proof-only graph. Leaving
-                    // its upper bits unconstrained is an overapproximation.
-                    if !self.defer_sums { sum[n.min(used_x + end)..].fill(0); }
-                    next.push(sum);
-                }
+            // Write only to consumed positions. Keep the order of additions,
+            // including the carry identities recorded by add.
+            let pairs = rows.len() / 2;
+            for i in 0..pairs {
+                let mut sum = self.add(&rows[2*i], &rows[2*i+1], false);
+                let end = used_y.min((i + 1) * span);
+                if !self.defer_sums { sum[n.min(used_x + end)..].fill(0); }
+                rows[i] = sum;
             }
-            rows = next;
+            let odd = rows.len() % 2;
+            if odd != 0 {
+                rows.swap(pairs, 2*pairs);
+            }
+            rows.truncate(pairs + odd);
         }
         rows.pop().unwrap()
     }
@@ -366,12 +432,45 @@ impl Graph {
         read(bits, root) == 0
     }
 
+    // Consecutive lanes represent consecutive blocks of 64 assignments.
+    // Only allocate the wider scratch space for complete vector batches.
+    fn exhaustive_wide(&self, root: u32) -> Option<Vec<u64>> {
+        use core::simd::u64x4;
+        let edge = |bits: &[u64x4], id: u32| {
+            let word = bits[(id / 2) as usize];
+            if id & 1 == 0 { word } else { !word }
+        };
+        let mut bits = vec![u64x4::splat(0); self.nodes.len()];
+        for base in (0..(1usize << self.inputs)).step_by(256) {
+            for (i, &(op, a, b)) in self.nodes.iter().enumerate().skip(1) {
+                bits[i] = match op {
+                    0 => match a {
+                        0..=5 => u64x4::splat(LANES[a as usize]),
+                        6 => u64x4::from_array([0, u64::MAX, 0, u64::MAX]),
+                        7 => u64x4::from_array([0, 0, u64::MAX, u64::MAX]),
+                        _ => u64x4::splat(if (base >> a) & 1 != 0 { u64::MAX } else { 0 }),
+                    },
+                    1 => edge(&bits, a) & edge(&bits, b),
+                    _ => edge(&bits, a) ^ edge(&bits, b),
+                };
+            }
+            for (lane, &hits) in edge(&bits, root).to_array().iter().enumerate() {
+                if hits != 0 {
+                    let assignment = base + lane * 64 + hits.trailing_zeros() as usize;
+                    return Some((0..self.inputs).map(|i| ((assignment >> i) & 1) as u64).collect());
+                }
+            }
+        }
+        None
+    }
+
     // A sample can only establish a difference. Equality needs an exact zero root.
     pub fn witness(&self, root: u32) -> Result<Option<Vec<u64>>, String> {
         let _solve = crate::general::profile::start(crate::general::profile::Stage::Search);
         if root == 0 { return Ok(None); }
         if self.defer_sums { return Err("deferred sums require concrete replay".into()); }
         if self.inputs <= EXHAUSTIVE_INPUTS {
+            if self.inputs >= 8 { return Ok(self.exhaustive_wide(root)); }
             let mut input = vec![0u64; self.inputs];
             let mut bits = vec![0; self.nodes.len()];
             for base in (0..(1usize << self.inputs)).step_by(64) {
@@ -413,6 +512,12 @@ impl Graph {
             return Err("use modular arithmetic and division proofs".into());
         }
         let mut bdd = Bdd { deadline: self.deadline, ..Bdd::default() };
+        // A graph node may contribute to many cofactors, but its count
+        // is a cheap initial capacity estimate, not a limit on the proof.
+        let hint = self.nodes.len().min(8192);
+        bdd.nodes.reserve(hint);
+        bdd.unique.reserve(hint);
+        bdd.cache.reserve(hint);
         bdd.nodes.push((u32::MAX, 0, 0));
         let mut map = vec![u32::MAX; self.nodes.len()];
         map[0] = 0;
@@ -433,15 +538,19 @@ impl Graph {
 
     // One lane per possible deletion. Only commit changes that preserve
     // the observed difference, then retest earlier bits after each pass.
-    pub fn minimize(&self, root: u32, model: &mut [u64]) {
+    pub fn replay(&self, root: u32, model: &mut [u64]) -> Vec<u64> {
         // Exhaustive witness search visits assignments in numeric order.
         // Clearing even one set bit would give an earlier assignment.
-        if self.inputs <= EXHAUSTIVE_INPUTS { return; }
+        if self.inputs <= EXHAUSTIVE_INPUTS || model.iter().all(|&b| b == 0) {
+            return self.simulate(model);
+        }
         let mut values = vec![0; self.nodes.len()];
         let mut lanes = vec![0; model.len()];
+        let mut ones = Vec::new();
         loop {
             let mut changed = false;
-            let ones: Vec<usize> = (0..model.len()).filter(|&i| model[i] != 0).collect();
+            ones.clear();
+            ones.extend((0..model.len()).filter(|&i| model[i] != 0));
             for batch in ones.chunks(64) {
                 for (x, &b) in lanes.iter_mut().zip(model.iter()) {
                     *x = if b == 0 { 0 } else { u64::MAX };
@@ -450,6 +559,13 @@ impl Graph {
                 self.evaluate(&lanes, &mut values);
                 let good = read(&values, root) & (u64::MAX >> (64 - batch.len()));
                 if good == 0 { continue; }
+                // One successful lane already is the combined deletion.
+                // Every other bit in this concrete input is unchanged.
+                if good & (good - 1) == 0 {
+                    model[batch[good.trailing_zeros() as usize]] = 0;
+                    changed = true;
+                    continue;
+                }
                 for (j, &i) in batch.iter().enumerate() {
                     if (good >> j) & 1 != 0 { lanes[i] = 0; }
                     else { lanes[i] = u64::MAX; }
@@ -465,6 +581,9 @@ impl Graph {
             }
             if !changed { break; }
         }
+        // Re-evaluate the final concrete model, never a trial lane.
+        self.evaluate(model, &mut values);
+        values
     }
 
 }

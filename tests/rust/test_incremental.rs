@@ -593,6 +593,25 @@ fn histogram_bound_needs_initialization_and_the_actual_recurrence() {
     }
 }
 
+// A frozen transition cannot distinguish the functions of interchangeable
+// registers. Pass the fixture's known roles directly to the proof kernel.
+fn tree_fixture(
+    f: &crate::logic::Logic,
+    pins: &std::collections::BTreeMap<String, crate::sat::Lit>,
+    out: &std::collections::BTreeMap<String, crate::sat::Lit>,
+    base: crate::sat::Lit,
+    end: Instant,
+) -> crate::rtl::Res<Option<crate::sat::Lit>> {
+    let Some(view) = crate::transition::Transition::read(f, pins, out) else {
+        return Ok(None);
+    };
+    let fields = [
+        "top_state", "build_state", "sort_state", "next_free_node", "input_index",
+        "root", "current_node", "sp", "left_child", "right_child", "stack", "done",
+    ];
+    crate::transition::check_tree(f, fields.map(|key| &view.words[key]), base, end)
+}
+
 #[test]
 fn ordered_stack_requires_actual_transition_closure_and_one_writer() {
     use crate::logic::{Logic, T};
@@ -629,9 +648,11 @@ fn ordered_stack_requires_actual_transition_closure_and_one_writer() {
         }
     }
     let try_rule = |o: &BTreeMap<String, crate::sat::Lit>| {
-        crate::transition::ordered_tree(&f, &p, o, T, Instant::now() + Duration::from_secs(8))
+        tree_fixture(&f, &p, o, T, Instant::now() + Duration::from_secs(8))
             .unwrap()
     };
+    let end = Instant::now() + Duration::from_secs(8);
+    assert!(crate::transition::ordered_tree(&f, &p, &out, T, end).unwrap().is_none());
     assert!(try_rule(&out).is_some());
     let mut mixed = out.clone();
     mixed.insert("e1_next:sp_0".into(), T);
@@ -807,7 +828,7 @@ fn separate_right_child_check_preserves_the_active_stack() {
         out.insert(format!("e0_next:sort_state_{j}"), b.one);
     }
     let end = Instant::now() + Duration::from_secs(5);
-    let guard = crate::transition::ordered_tree(&f, &p, &out, T, end)
+    let guard = tree_fixture(&f, &p, &out, T, end)
         .unwrap()
         .unwrap();
     let top = f.and(-p["q_top_state_0"], p["q_top_state_1"]);
@@ -822,7 +843,7 @@ fn separate_right_child_check_preserves_the_active_stack() {
     assert_ne!(changed, F);
     out.insert("d_current_node_2".into(), changed);
     out.insert("e0_next:current_node_2".into(), changed);
-    assert!(crate::transition::ordered_tree(&f, &p, &out, T, end)
+    assert!(tree_fixture(&f, &p, &out, T, end)
         .unwrap()
         .is_none());
 }
@@ -879,6 +900,7 @@ fn reference_reduction_replays_rare_models_under_the_guard() {
         let answer = check
             .reference(
                 &f,
+                &Default::default(),
                 &Default::default(),
                 &[],
                 Instant::now() + Duration::from_secs(5),

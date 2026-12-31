@@ -151,6 +151,22 @@ impl<T> Default for WatchLists<T> {
     }
 }
 
+// A swap-remove leaves the final entry outside the shortened span.
+// Keep only indices across the subsequent destination allocation.
+#[inline]
+fn take_watch<T: Copy>(span: &mut Span, data: &mut [T], pos: usize) -> T {
+    let watch = data[pos];
+    span.len -= 1;
+    data[pos] = data[span.start + span.len as usize];
+    watch
+}
+
+#[inline]
+fn copy_span<T: Copy>(data: &mut [T], begin: usize, start: usize, len: usize) {
+    let (old, new) = data.split_at_mut(begin);
+    new[..len].copy_from_slice(&old[start..start + len]);
+}
+
 impl<T: Copy> WatchLists<T> {
     pub(crate) fn reset(&mut self, slots: usize) {
         self.spans.clear();
@@ -176,8 +192,9 @@ impl<T: Copy> WatchLists<T> {
                 .checked_mul(2)
                 .expect("watch capacity overflow")
                 .max(2);
-            self.data.extend_from_within(s.start..s.start + len);
+            // Resize before splitting: no borrow survives a possible reallocation.
             self.data.resize(begin + s.capacity as usize, item);
+            copy_span(&mut self.data, begin, s.start, len);
             s.start = begin;
         } else {
             self.data[s.start + len] = item;
@@ -190,16 +207,50 @@ impl<T: Copy> WatchLists<T> {
     #[inline]
     pub(crate) fn relocate(&mut self, src: usize, pos: usize, dst: usize) {
         debug_assert_ne!(src, dst);
-        debug_assert!(self.span(src).contains(&pos));
-        let watch = self.data[pos];
-        let s = &mut self.spans[src];
-        s.len -= 1;
-        self.data[pos] = self.data[s.start + s.len as usize];
+        debug_assert!({
+            let range = self.span(src);
+            range.start <= pos && pos < range.end
+        });
+        let watch = take_watch(&mut self.spans[src], &mut self.data, pos);
         self.push(dst, watch);
     }
 }
 
-struct Search {
+// The search only uses these four operations on a score. Keep the
+// production arithmetic in binary64, including its order of rounding.
+trait Activity: Copy {
+    fn add(self, increment: Self) -> Self;
+    fn grow(self) -> Self;
+    fn large(self) -> bool;
+    fn shrink(self) -> Self;
+}
+
+impl Activity for f64 {
+    #[inline]
+    fn add(self, increment: Self) -> Self { self + increment }
+    #[inline]
+    fn grow(self) -> Self { self * 1.035 }
+    #[inline]
+    fn large(self) -> bool { self > 1e90 }
+    #[inline]
+    fn shrink(self) -> Self { self * 1e-90 }
+}
+
+#[inline]
+fn next_bump<A: Activity>(scores: &mut [A], bump: A) -> A {
+    let next = bump.grow();
+    if !next.large() {
+        return next;
+    }
+    let mut i = 0;
+    while i < scores.len() {
+        scores[i] = scores[i].shrink();
+        i += 1;
+    }
+    next.shrink()
+}
+
+struct Search<A = f64> {
     learned: Clause,
     phases: Vec<bool>,
     db: Rows<Lit>,
@@ -209,11 +260,108 @@ struct Search {
     cause: Vec<Option<usize>>,
     level: Vec<usize>,
     order: Vec<usize>,
-    activity: Vec<f64>,
+    activity: Vec<A>,
     log: Vec<usize>,
     consumed: usize,
     depth: usize,
     seen: Vec<bool>,
+}
+
+// Mark a variable at most once in the current cut. A pivot must not
+// be reintroduced by its own reason clause.
+#[inline]
+fn mark_cut(seen: &mut [bool], x: usize, pivot: usize, level: usize) -> bool {
+    if x == pivot || level == 0 || seen[x] {
+        return false;
+    }
+    seen[x] = true;
+    true
+}
+
+// Move the logical cut first. Activity is updated separately and only
+// for a newly marked variable, without changing its floating-point order.
+#[inline]
+fn visit_cut(
+    seen: &mut [bool],
+    row: &mut Clause,
+    count: &mut usize,
+    x: usize,
+    pivot: usize,
+    level: usize,
+    depth: usize,
+    lit: Lit,
+) -> bool {
+    if !mark_cut(seen, x, pivot, level) {
+        return false;
+    }
+    if level == depth {
+        *count += 1;
+    } else {
+        row.push(lit);
+    }
+    true
+}
+
+#[inline]
+fn pivot_position(log: &[usize], seen: &[bool], mut cursor: usize) -> usize {
+    cursor -= 1;
+    while !seen[log[cursor]] {
+        cursor -= 1;
+    }
+    cursor
+}
+
+#[inline]
+fn replacement(row: &[Lit], assigned: &[Lit]) -> usize {
+    let mut k = 2;
+    while k < row.len() && assigned[row[k].unsigned_abs() as usize] == -row[k] {
+        k += 1;
+    }
+    k
+}
+
+enum WatchAction {
+    Satisfied,
+    Move(Lit),
+    Unit,
+    Conflict,
+}
+
+// Normalize the two watched positions, then search only the unwatched tail.
+// The caller commits the changed blocker before acting on the result.
+#[inline]
+fn inspect_watch(row: &mut [Lit], assigned: &[Lit], false_lit: Lit) -> (Lit, WatchAction) {
+    if row[0] == false_lit {
+        row.swap(0, 1);
+    }
+    debug_assert!(row[1] == false_lit);
+    let keep = row[0];
+    let value = assigned[keep.unsigned_abs() as usize];
+    if value == keep {
+        return (keep, WatchAction::Satisfied);
+    }
+    let k = replacement(row, assigned);
+    if k < row.len() {
+        row.swap(1, k);
+        (keep, WatchAction::Move(row[1]))
+    } else if value == 0 {
+        (keep, WatchAction::Unit)
+    } else {
+        (keep, WatchAction::Conflict)
+    }
+}
+
+// Pop the latest marked trail entry. The count is the number of current
+// level variables before the pop, not the size of the whole cut.
+#[inline]
+fn pop_pivot(log: &[usize], seen: &mut [bool], cursor: usize, count: usize)
+    -> (usize, usize, usize)
+{
+    debug_assert!(count > 0);
+    let next = pivot_position(log, seen, cursor);
+    let pivot = log[next];
+    seen[pivot] = false;
+    (next, pivot, count - 1)
 }
 
 impl Search {
@@ -234,11 +382,13 @@ impl Search {
         self.db.push(row);
         id as usize
     }
+}
 
+impl<A: Activity> Search<A> {
     #[inline]
     fn record(&mut self, l: Lit, because: Option<usize>) {
         let x = l.unsigned_abs() as usize;
-        debug_assert_eq!(self.values[x], 0);
+        debug_assert!(self.values[x] == 0);
         self.cause[x] = because;
         self.level[x] = self.depth;
         self.values[x] = l;
@@ -247,95 +397,116 @@ impl Search {
 
     fn propagate(&mut self) -> Option<usize> {
         let _span = crate::profile::start(crate::profile::Stage::Propagate);
+        self.propagate_queue()
+    }
+
+    fn propagate_queue(&mut self) -> Option<usize> {
         while self.consumed < self.log.len() {
             let lit = self.values[self.log[self.consumed]];
             let event = bucket(lit);
             self.consumed += 1;
-            for i in self.binary.span(event) {
-                let Watch { id, other } = self.binary.data[i];
-                let v = self.values[other.unsigned_abs() as usize];
-                if v == 0 {
-                    self.record(other, Some(id as usize));
-                } else if v != other {
-                    return Some(id as usize);
-                }
+            if let Some(id) = self.propagate_binary(event) {
+                return Some(id);
             }
-            let mut active = self.watches.span(event);
-            while active.start < active.end {
-                let i = active.start;
-                let Watch { id, other } = self.watches.data[i];
-                if self.values[other.unsigned_abs() as usize] == other {
-                    active.start += 1;
-                    continue;
-                }
-                let row = &mut self.db[id as usize];
-                if row[0] == -lit {
-                    row.swap(0, 1);
-                }
-                debug_assert_eq!(row[1], -lit);
-                let keep = row[0];
-                let value = self.values[keep.unsigned_abs() as usize];
-                self.watches.data[i].other = keep;
-                if value != keep {
-                    if let Some(k) = (2..row.len()).find(|&k| {
-                        let x = row[k];
-                        self.values[x.unsigned_abs() as usize] != -x
-                    }) {
-                        row.swap(1, k);
-                        self.watches.relocate(event, i, bucket(-row[1]));
-                        active.end -= 1;
-                        continue;
-                    }
-                    if value != 0 {
-                        // The rest of this bucket is still live on backjump.
-
-                        return Some(id as usize);
-                    }
-                    self.record(keep, Some(id as usize));
-                }
-                active.start += 1;
+            if let Some(id) = self.propagate_watches(event, lit) {
+                return Some(id);
             }
         }
         None
     }
 
+    #[inline]
+    fn propagate_binary(&mut self, event: usize) -> Option<usize> {
+        let mut active = self.binary.span(event);
+        while active.start < active.end {
+            let Watch { id, other } = self.binary.data[active.start];
+            let v = self.values[other.unsigned_abs() as usize];
+            if v == 0 {
+                self.record(other, Some(id as usize));
+            } else if v != other {
+                return Some(id as usize);
+            }
+            active.start += 1;
+        }
+        None
+    }
+
+    #[inline]
+    fn propagate_watches(&mut self, event: usize, lit: Lit) -> Option<usize> {
+        let mut active = self.watches.span(event);
+        while active.start < active.end {
+            let i = active.start;
+            let Watch { id, other } = self.watches.data[i];
+            if self.values[other.unsigned_abs() as usize] != other {
+                let (keep, action) = inspect_watch(&mut self.db[id as usize], &self.values, -lit);
+                self.watches.data[i].other = keep;
+                match action {
+                    WatchAction::Satisfied => {}
+                    WatchAction::Move(next) => {
+                        self.watches.relocate(event, i, bucket(-next));
+                        active.end -= 1;
+                        // The old tail now occupies the current slot.
+                        continue;
+                    }
+                    WatchAction::Unit => self.record(keep, Some(id as usize)),
+                    WatchAction::Conflict => return Some(id as usize),
+                }
+            }
+            active.start += 1;
+        }
+        None
+    }
+
+    #[inline]
+    fn add_reason(&mut self, id: usize, pivot: usize, row: &mut Clause, count: &mut usize, bump: A) {
+        let reason = &self.db[id];
+        let mut i = 0;
+        while i < reason.len() {
+            let lit = reason[i];
+            let x = lit.unsigned_abs() as usize;
+            if visit_cut(&mut self.seen, row, count, x, pivot, self.level[x], self.depth, lit) {
+                self.activity[x] = self.activity[x].add(bump);
+            }
+            i += 1;
+        }
+    }
+
+    #[inline]
+    fn redundant(&self, x: usize) -> bool {
+        let Some(id) = self.cause[x] else { return false };
+        let reason = &self.db[id];
+        let mut i = 0;
+        while i < reason.len() {
+            let v = reason[i].unsigned_abs() as usize;
+            if v != x && self.level[v] != 0 && !self.seen[v] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     // First UIP. Every marked variable is either on the current-level
     // frontier or already retained in the learned clause. Root assignments
     // follow by unit propagation and need no entry in the learned clause.
-    fn resolve(&mut self, mut id: usize, bump: f64) -> (Clause, usize) {
+    fn resolve(&mut self, id: usize, bump: A) -> (Clause, usize) {
         let mut row = std::mem::take(&mut self.learned);
         row.clear();
+        let (kept, back) = self.analyze(&mut row, id, bump);
+        row.truncate(kept);
+        (row, back)
+    }
+
+    fn analyze(&mut self, row: &mut Clause, mut id: usize, bump: A) -> (usize, usize) {
         row.push(0);
         let mut count = 0;
         let mut cursor = self.log.len();
         let mut pivot = 0;
         loop {
-            for &l in &self.db[id] {
-                let x = l.unsigned_abs() as usize;
-                let level = self.level[x];
-                if x == pivot || level == 0 || self.seen[x] {
-                    continue;
-                }
-                self.seen[x] = true;
-                self.activity[x] += bump;
-                if level == self.depth {
-                    count += 1;
-                } else {
-                    row.push(l);
-                }
-            }
-            debug_assert!(count > 0);
-            loop {
-                cursor -= 1;
-                pivot = self.log[cursor];
-                if self.seen[pivot] {
-                    break;
-                }
-            }
-            self.seen[pivot] = false;
-            count -= 1;
+            self.add_reason(id, pivot, row, &mut count, bump);
+            (cursor, pivot, count) = pop_pivot(&self.log, &mut self.seen, cursor, count);
             if count == 0 {
-                row[0] = -self.values[pivot];
+                row[0] = 0i32 - self.values[pivot];
                 break;
             }
             id = self.cause[pivot].expect("decision reached before UIP");
@@ -344,38 +515,42 @@ impl Search {
         // remove the implied literal. Antecedents precede it on the trail.
         let mut back = 0;
         let mut kept = 1;
-        for i in 1..row.len() {
+        let mut i = 1;
+        while i < row.len() {
             let x = row[i].unsigned_abs() as usize;
             self.seen[x] = false;
-            if self.cause[x].is_some_and(|reason| {
-                self.db[reason].iter().all(|l| {
-                    let v = l.unsigned_abs() as usize;
-                    v == x || self.level[v] == 0 || self.seen[v]
-                })
-            }) {
-                continue;
+            if !self.redundant(x) {
+                row[kept] = row[i];
+                if self.level[x] > back {
+                    back = self.level[x];
+                    row.swap(1, kept);
+                }
+                kept += 1;
             }
-            row[kept] = row[i];
-            if self.level[x] > back {
-                back = self.level[x];
-                row.swap(1, kept);
-            }
-            kept += 1;
+            i += 1;
         }
-        row.truncate(kept);
-        (row, back)
+        (kept, back)
     }
 
     fn rewind(&mut self, to: usize) {
-        while let Some(&x) = self.log.last() {
+        let end = self.rollback(to);
+        self.log.truncate(end);
+    }
+
+    // Truncating the trail once leaves all earlier assignments intact.
+    fn rollback(&mut self, to: usize) -> usize {
+        let mut end = self.log.len();
+        while end > 0 {
+            let x = self.log[end - 1];
             if self.level[x] <= to {
                 break;
             }
             self.values[x] = 0;
-            self.log.pop();
+            end -= 1;
         }
-        self.consumed = self.log.len();
+        self.consumed = end;
         self.depth = to;
+        end
     }
 }
 
@@ -620,13 +795,7 @@ fn drive<'a>(
             }
             let (row, back) = s.resolve(id, bump);
             s.rewind(back);
-            bump *= 1.035;
-            if bump > 1e90 {
-                for a in &mut s.activity {
-                    *a *= 1e-90;
-                }
-                bump *= 1e-90;
-            }
+            bump = next_bump(&mut s.activity, bump);
             let forced = row[0];
             let why = s.insert(&row);
             // The inserted literals now live in the clause database.
@@ -826,6 +995,45 @@ impl Projection {
         }
     }
 }
+
+// Test the next requested assumption against the retained decision prefix.
+#[inline]
+fn keep_level(
+    keep: usize,
+    requested: Lit,
+    assigned: Lit,
+    level: usize,
+    implied: bool,
+) -> Option<usize> {
+    if assigned != requested {
+        return None;
+    }
+    if level <= keep {
+        return Some(keep);
+    }
+    if level == keep + 1 && !implied {
+        return Some(level);
+    }
+    None
+}
+
+// Scan only the consecutive prefix. The first mismatch or skipped
+// decision stops reuse, even when a later requested literal still holds.
+fn retained_level(units: &[Lit], values: &[Lit], levels: &[usize], causes: &[Option<usize>]) -> usize {
+    let mut keep = 0;
+    let mut i = 0;
+    while i < units.len() {
+        let lit = units[i];
+        let x = lit.unsigned_abs() as usize;
+        match keep_level(keep, lit, values[x], levels[x], causes[x].is_some()) {
+            Some(level) => keep = level,
+            None => break,
+        }
+        i += 1;
+    }
+    keep
+}
+
 impl Session {
     #[cfg(test)]
     pub fn new(n: usize, base: Formula, pins: &[Lit]) -> Self {
@@ -884,20 +1092,7 @@ impl Session {
         let result = if let Some(s) = self.solver.as_mut() {
             // Reuse only consecutive levels whose decisions are requested
             // again. Implied literals at an earlier retained level are safe.
-            let mut keep = 0;
-            for &lit in units.iter() {
-                let x = lit.unsigned_abs() as usize;
-                if s.values[x] != lit {
-                    break;
-                }
-                if s.level[x] <= keep {
-                    continue;
-                }
-                if s.level[x] != keep + 1 || s.cause[x].is_some() {
-                    break;
-                }
-                keep += 1;
-            }
+            let keep = retained_level(units, &s.values, &s.level, &s.cause);
             if s.depth > keep {
                 s.rewind(keep);
             }

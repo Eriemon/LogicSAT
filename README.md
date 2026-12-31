@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ad4ee"></a>
-  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.2.0"><img alt="LogicSAT v1.2.0" src="https://img.shields.io/badge/version-v1.2.0-8ce85d"></a>
+  <a href="https://github.com/Eriemon/LogicSAT/tree/v1.3.0"><img alt="LogicSAT v1.3.0" src="https://img.shields.io/badge/version-v1.3.0-8ce85d"></a>
   <img alt="Written in Rust and Rattle" src="https://img.shields.io/badge/language-Rust%20%2B%20Rattle-ffb85c">
   <img alt="RTL equivalence checking" src="https://img.shields.io/badge/target-RTL%20equivalence-8ce85d">
 </p>
@@ -24,6 +24,7 @@ LogicSAT 是一款开源 RTL 等价性验证工具，提供 Rust 和 Rattle 两�
 
 | 版本 | 主要变化 |
 | --- | --- |
+| [**v1.3.0**](https://github.com/Eriemon/LogicSAT/tree/v1.3.0) | 按寄存器行为和数据依赖识别归纳模板，改进 RTL 词法分析、数组选位与反例重放，新增 Lean 证明和差分测试。[完整说明](docs/release/v1.3.0.md) |
 | [**v1.2.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.2.0) | 修正两版 `case` 比较位宽和 Rattle 有符号参数扩展，减少 RTL 展开与 BLIF 核验开销。[完整说明](docs/release/v1.2.0.md) |
 | [**v1.1.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.1.0) | 新增 Linux x86-64 Rattle 实验版，优化组合等价证明、反例重放和网表核验。[完整说明](docs/release/v1.1.0.md) |
 | [**v1.0.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0) | 首次发布 Rust 单文件版。支持组合与时序等价检查、最短反例、波形导出和证明复核。[完整说明](docs/release/v1.0.0.md) |
@@ -63,6 +64,8 @@ https://github.com/user-attachments/assets/3365f84a-5225-40d4-a42b-9d7651b8507b
 
 ## 下载
 
+要使用 **v1.3.0**，请获取[该标签的源码](https://github.com/Eriemon/LogicSAT/tree/v1.3.0)，按下方说明构建。以下二进制链接指向最近发布的预编译版本。
+
 从[最新稳定版](https://github.com/Eriemon/LogicSAT/releases/latest)选择一个文件，使用同一版本的 [SHA256SUMS](https://github.com/Eriemon/LogicSAT/releases/latest/download/SHA256SUMS) 核对下载内容。
 
 | 平台 | 文件 | 适用场景 |
@@ -85,11 +88,15 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 
 ## 性能对比
 
+v1.3.0 的 Rust 和 Rattle 均通过 506 对组合设计和 8 项公开检查。Rattle 在 **511/514** 项上快于 Rust，几何平均加速 **2.38×**。每项预热一次，取 31 次正式计时的中位数。开发过程中仍有部分项目出现回退。[测量方法与限制](docs/release/v1.3.0.md#简体中文)
+
+**历史四工具对照**　下图来自最近一次四款工具同批实测。v1.3.0 未重新计时 EQY 和 Yosys SAT。
+
 <p align="center">
   <img src="assets/readme/benchmark.png" width="100%" alt="LogicSAT-rust and LogicSAT-rattle compared with Yosys SAT and EQY on 410 checks with valid results from all four tools.">
 </p>
 
-在同一台 Linux 主机上，本地 Rust 和 Rattle 构建均在 506 对组合 RTL 和 8 项公开检查中给出清单预期结果。四款工具共同通过 410 项，每个有效结果取 31 次计时的中位数。Rattle 在其中 410 项快于 Rust，几何平均加速比为 **2.37×**。每类展示加速最高的一例。其余 104 项因参考工具超时或未通过验收而未计入四方汇总。[测量方法与完整结果](docs/rattle/comparison.md) · [优化与回退](docs/rattle/spawn-latency.md) · [LS-1278 仿真差异](docs/rattle/integrity-audit.md)
+该批次在同一台 Linux 主机上进行，Rust 和 Rattle 构建均在 506 对组合 RTL 和 8 项公开检查中给出清单预期结果。四款工具共同通过 410 项，每个有效结果取 31 次计时的中位数。Rattle 在其中 410 项快于 Rust，几何平均加速比为 **2.37×**。每类展示加速最高的一例。其余 104 项因参考工具超时或未通过验收而未计入四方汇总。[测量方法与完整结果](docs/rattle/comparison.md) · [优化与回退](docs/rattle/spawn-latency.md) · [LS-1278 仿真差异](docs/rattle/integrity-audit.md)
 
 ## 功能入口
 
@@ -137,7 +144,7 @@ Jiyuan Liu、He Li · Southeast University（东南大学）· HIQC（Heterogene
   author  = {Liu, Jiyuan and Li, He},
   title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust} and {Rattle}},
   year    = {2026},
-  version = {1.2.0},
+  version = {1.3.0},
   url     = {https://github.com/Eriemon/LogicSAT},
   license = {Apache-2.0},
   note    = {Standalone RTL equivalence checker and SAT solver}

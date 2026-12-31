@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache-2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-2ad4ee"></a>
-  <a href="https://github.com/Eriemon/LogicSAT/releases/tag/v1.2.0"><img alt="LogicSAT v1.2.0" src="https://img.shields.io/badge/version-v1.2.0-8ce85d"></a>
+  <a href="https://github.com/Eriemon/LogicSAT/tree/v1.3.0"><img alt="LogicSAT v1.3.0" src="https://img.shields.io/badge/version-v1.3.0-8ce85d"></a>
   <img alt="Written in Rust and Rattle" src="https://img.shields.io/badge/language-Rust%20%2B%20Rattle-ffb85c">
   <img alt="RTL equivalence checking" src="https://img.shields.io/badge/target-RTL%20equivalence-8ce85d">
 </p>
@@ -24,6 +24,7 @@ LogicSAT is an open-source RTL equivalence checker with independent Rust and Rat
 
 | Version | Highlights |
 | --- | --- |
+| [**v1.3.0**](https://github.com/Eriemon/LogicSAT/tree/v1.3.0) | Checks induction patterns by register behavior and data dependencies. Improves RTL tokenization, array access and counterexample replay. Adds Lean proofs and differential tests. [Release notes](docs/release/v1.3.0.md) |
 | [**v1.2.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.2.0) | Fixes case-expression widths in both implementations and signed parameter extension in Rattle. Reduces RTL elaboration and BLIF validation overhead. [Release notes](docs/release/v1.2.0.md) |
 | [**v1.1.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.1.0) | Adds an experimental Rattle executable for Linux x86-64, with faster combinational checks, counterexample replay and netlist validation. [Release notes](docs/release/v1.1.0.md) |
 | [**v1.0.0**](https://github.com/Eriemon/LogicSAT/releases/tag/v1.0.0) | First standalone Rust release. Combinational and sequential equivalence, shortest counterexamples, waveform export and proof checking. [Release notes](docs/release/v1.0.0.md) |
@@ -63,6 +64,8 @@ https://github.com/user-attachments/assets/3365f84a-5225-40d4-a42b-9d7651b8507b
 
 ## Download
 
+For **v1.3.0**, [get the tagged source](https://github.com/Eriemon/LogicSAT/tree/v1.3.0) and follow the build instructions below. The binary links track the latest published release.
+
 Choose one executable from the [latest stable release](https://github.com/Eriemon/LogicSAT/releases/latest). Download [SHA256SUMS](https://github.com/Eriemon/LogicSAT/releases/latest/download/SHA256SUMS) from the same release to verify it.
 
 | Platform | File | When to choose it |
@@ -86,11 +89,15 @@ cargo test --release --locked --manifest-path rust/Cargo.toml
 
 ## Benchmarks
 
+Both v1.3.0 implementations matched the expected results on 506 combinational pairs and 8 public checks. Rattle was faster on **511/514** checks, with a **2.38×** geometric mean speedup over Rust. Each time is the median of 31 measured runs after one warm-up. Some checks regressed during development. [Method and limitations](docs/release/v1.3.0.md#english)
+
+**Earlier four-tool benchmark.** The figure uses the last run that timed all four tools together. EQY and Yosys SAT were not rerun for v1.3.0.
+
 <p align="center">
   <img src="assets/readme/benchmark.png" width="100%" alt="LogicSAT-rust and LogicSAT-rattle compared with Yosys SAT and EQY on 410 checks with valid results from all four tools.">
 </p>
 
-Local Rust and Rattle builds matched all 506 combinational pairs and 8 public checks on the same Linux host. All four tools passed 410 checks. Each valid time is the median of 31 measured runs. Rattle was faster than Rust on 410 of those checks, with a geometric mean speedup of **2.37×**. The figure highlights the highest speedup per category. The other 104 checks timed out or failed reference validation. [Full results](docs/rattle/comparison.md) · [Optimizations and regressions](docs/rattle/spawn-latency.md) · [LS-1278 replay discrepancy](docs/rattle/integrity-audit.md)
+In that run, the Rust and Rattle builds matched all 506 combinational pairs and 8 public checks on the same Linux host. All four tools passed 410 checks. Each valid time is the median of 31 measured runs. Rattle was faster than Rust on 410 of those checks, with a geometric mean speedup of **2.37×**. The figure highlights the highest speedup per category. The other 104 checks timed out or failed reference validation. [Full results](docs/rattle/comparison.md) · [Optimizations and regressions](docs/rattle/spawn-latency.md) · [LS-1278 replay discrepancy](docs/rattle/integrity-audit.md)
 
 ## Commands and results
 
@@ -138,7 +145,7 @@ If you use LogicSAT in research, teaching or engineering, cite the software usin
   author  = {Liu, Jiyuan and Li, He},
   title   = {{LogicSAT}: {RTL} Equivalence Checking in {Rust} and {Rattle}},
   year    = {2026},
-  version = {1.2.0},
+  version = {1.3.0},
   url     = {https://github.com/Eriemon/LogicSAT},
   license = {Apache-2.0},
   note    = {Standalone RTL equivalence checker and SAT solver}

@@ -85,13 +85,77 @@ pub fn expose_wire(module: &mut Module, name: &str) -> Res<()> {
     Ok(())
 }
 
+// The surrounding quotes have been consumed by the lexer.
+fn escape_byte(c: u8) -> Option<u8> {
+    match c {
+        b'n' => Some(10),
+        b't' => Some(9),
+        b'v' => Some(11),
+        b'f' => Some(12),
+        b'a' => Some(7),
+        b'\\' | b'"' => Some(c),
+        _ => None,
+    }
+}
+
+fn string_bytes(body: &[u8]) -> Res<Vec<u8>> {
+    let mut out = Vec::with_capacity(body.len().min(128));
+    let mut i = 0;
+    while i < body.len() {
+        let mut c = body[i];
+        i += 1;
+        if c == b'\\' {
+            c = *body.get(i).ok_or("incomplete escape")?;
+            i += 1;
+            if c == b'x' || matches!(c, b'0'..=b'7') {
+                let hex = c == b'x';
+                let base = if hex { 16 } else { 8 };
+                let mut value = if hex { 0 } else { u32::from(c - b'0') };
+                let start = i;
+                while i < body.len() && i - start < 2 {
+                    if let Some(digit) = (body[i] as char).to_digit(base) {
+                        value = value * base + digit;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if hex && i == start {
+                    return Err("empty hex escape".into());
+                }
+                c = u8::try_from(value).map_err(|_| "string escape overflow")?;
+            } else {
+                c = escape_byte(c).ok_or("unsupported string escape")?;
+            }
+        }
+        if out.len() == 128 {
+            return Err("unsupported string".into());
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+// Positive signed decimal constants also need a zero sign bit.
+// An explicitly sized literal, by contrast, is truncated to its size.
+fn natural_width(bits: usize, signed_decimal: bool) -> usize {
+    if bits < 32 {
+        32
+    } else if signed_decimal {
+        bits + 1
+    } else {
+        bits
+    }
+}
+
 pub fn literal(raw: &str, min: usize, logic: &Logic) -> Res<Word> {
     if raw == "1'b0" || raw == "1'b1" {
         return Ok(number(u128::from(raw == "1'b1"), min.max(1)));
     }
     if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
         if let Ok(value) = raw.parse::<u32>() {
-            return Ok(number(value as u128, min.max(32)));
+            let required = natural_width((32 - value.leading_zeros()) as usize, true);
+            return Ok(number(value as u128, min.max(required)));
         }
     }
     if raw.starts_with('"') && raw.ends_with('"') {
@@ -99,9 +163,18 @@ pub fn literal(raw: &str, min: usize, logic: &Logic) -> Res<Word> {
         if bytes.is_empty() {
             return Ok(vec![ZERO; min.max(8)]);
         }
-        if !bytes.is_ascii() || bytes.len() > 128 {
+        if !bytes.is_ascii() {
             return Err("unsupported string".into());
         }
+        let decoded;
+        let bytes = if bytes.contains(&b'\\') {
+            decoded = string_bytes(bytes)?;
+            decoded.as_slice()
+        } else if bytes.len() <= 128 {
+            bytes
+        } else {
+            return Err("unsupported string".into());
+        };
         let v: Word = bytes
             .iter()
             .rev()
@@ -111,7 +184,26 @@ pub fn literal(raw: &str, min: usize, logic: &Logic) -> Res<Word> {
     }
     let clean = raw.replace('_', "").to_ascii_lowercase();
     if let Some((width, number)) = clean.split_once("'s") {
-        let mut bits = literal(&format!("{width}'{number}"), 0, logic)?;
+        let mut bits = if width.is_empty() {
+            if let Some(decimal) = number.strip_prefix('d') {
+                if decimal.is_empty() || !decimal.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("invalid signed decimal".into());
+                }
+                literal(decimal, 0, logic)?
+            } else {
+                let digit_bits = match number.as_bytes().first() {
+                    Some(b'b') => 1,
+                    Some(b'o') => 3,
+                    Some(b'h') => 4,
+                    _ => return Err("bad radix".into()),
+                };
+                let size = (number.len() - 1) * digit_bits;
+                literal(&format!("{size}'{number}"), 0, logic)?
+            }
+        } else {
+            literal(&format!("{width}'{number}"), 0, logic)?
+        };
+        let min = if width.is_empty() { min.max(32) } else { min };
         let sign = *bits.last().ok_or("empty signed literal")?;
         bits.resize(bits.len().max(min), sign);
         return Ok(bits);
@@ -153,10 +245,10 @@ pub fn literal(raw: &str, min: usize, logic: &Logic) -> Res<Word> {
         let val = digits
             .parse::<u128>()
             .map_err(|_| format!("bad number {raw}"))?;
-        let n = if clean.contains('\'') {
-            width
+        let n = if clean.starts_with('\'') || !clean.contains('\'') {
+            width.max(natural_width((128 - val.leading_zeros()) as usize, !clean.starts_with('\'')))
         } else {
-            width.max((128 - val.leading_zeros()) as usize)
+            width
         };
         return Ok(fit(number(val, n), min.max(n)));
     }
@@ -164,6 +256,15 @@ pub fn literal(raw: &str, min: usize, logic: &Logic) -> Res<Word> {
         2 => 1,
         8 => 3,
         _ => 4,
+    };
+    let width = if clean.starts_with('\'') {
+        let n = width.max(natural_width(digits.len() * count, false));
+        if n > 8192 {
+            return Err("literal width or digits".into());
+        }
+        n
+    } else {
+        width
     };
     let mut word = vec![];
     for c in digits.chars().rev() {
@@ -656,12 +757,9 @@ impl<'a, 'b> Eval<'a, 'b> {
         match e {
             Expr::Id(id) => {
                 s.signed.contains(id)
-                    || id.contains("'s")
-                    || id.contains("'S")
-                    || (id.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                        && !id.contains('\'')
-                        && !id.starts_with("0x")
-                        && !id.starts_with("0b"))
+                    || (id.as_bytes().first().is_some_and(|b| b.is_ascii_digit() || *b == b'\'')
+                        && (id.contains("'s") || id.contains("'S")
+                            || (!id.contains('\'') && !id.starts_with("0x") && !id.starts_with("0b"))))
             }
             // Selecting an entire unpacked element keeps the signed
             // type of the word. Selecting packed bits does not.
@@ -714,7 +812,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     if id == "1'b0" || id == "1'b1" {
                         return Ok(1);
                     }
-                    if id.as_bytes()[0].is_ascii_digit() && id.parse::<u32>().is_ok() {
+                    if id.as_bytes()[0].is_ascii_digit() && id.parse::<i32>().is_ok() {
                         return Ok(32);
                     }
                     Ok(literal(id, 0, self.circuit)?.len())
@@ -1987,30 +2085,19 @@ impl<'a, 'b> Eval<'a, 'b> {
                         }
                     }
                 }
+                // An inline int/integer loop variable has a signed 32-bit type.
+                // A declared vector retains its original width and signedness.
+                if !s.widths.contains_key(id) && !id.starts_with("$while_") {
+                    s.signed.insert(id.clone());
+                }
                 let size = s.widths.get(id).copied().unwrap_or(32);
                 let value = self.eval(init, s, size)?;
                 s.widths.insert(id.clone(), size);
                 s.vars.insert(id.clone(), fit(value, size));
                 for _ in 0..=8192 {
-                    let active = if let Expr::Binary(op, x, y) = test {
-                        if matches!(&**x,Expr::Id(n) if n==id)
-                            && matches!(op.as_str(), "<" | ">" | ">=" | "<=")
-                        {
-                            let left = self.index(x, s)? as i32;
-                            let right = self.index(y, s)? as i32;
-                            match op.as_str() {
-                                "<" => left < right,
-                                ">" => left > right,
-                                ">=" => left >= right,
-                                _ => left <= right,
-                            }
-                        } else {
-                            self.index(test, s)? != 0
-                        }
-                    } else {
-                        self.index(test, s)? != 0
-                    };
-                    if !active {
+                    // decimal_index handles nonnegative small counters. Other
+                    // conditions need full expression sizing before comparison.
+                    if self.index(test, s)? == 0 {
                         return Ok(());
                     }
                     self.execute(body, s, clocked)?;

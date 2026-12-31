@@ -267,6 +267,16 @@ pub(crate) fn statement(a: &mut Action, m: &Names) {
         Action::Reject(_) => {}
     }
 }
+// A 32-bit counter that stepped below zero is stored as its unsigned
+// bit pattern. Preserve the sign when reinserting that pattern into an AST.
+fn counter_literal(bits: usize) -> String {
+    if bits > i32::MAX as usize && bits <= u32::MAX as usize {
+        format!("32'sd{bits}")
+    } else {
+        bits.to_string()
+    }
+}
+
 // Expand finite procedural loops before deriving memory port identities.
 // One budget covers nested loops. Refuse data-dependent bounds.
 pub(crate) fn expand_writes(
@@ -281,7 +291,7 @@ pub(crate) fn expand_writes(
             let mut value = static_value(lib, m, f, start)?;
             let mut parts = vec![];
             loop {
-                let subst = Names::from([(index.clone(), value.to_string())]);
+                let subst = Names::from([(index.clone(), counter_literal(value))]);
                 let mut condition = test.clone();
                 expr(&mut condition, &subst);
                 if static_value(lib, m, f, &condition)? == 0 {
@@ -560,7 +570,7 @@ fn expand(
             let mut number = static_value(lib, top, f, &init)?;
             for round in 0..=8192 {
                 let mut names = Names::new();
-                names.insert(id.clone(), number.to_string());
+                names.insert(id.clone(), counter_literal(number));
                 let mut cond = test.clone();
                 expr(&mut cond, &names);
                 if static_value(lib, top, f, &cond)? == 0 {
